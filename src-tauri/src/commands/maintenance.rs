@@ -1,22 +1,32 @@
-//! 库维护命令：压缩历史数据 / 整理文件 / 取消。thin wrapper，任务逻辑在 maintenance 模块
+//! 库维护命令：压缩历史数据 / 回填会话归属 / 整理文件 / 取消。thin wrapper，任务逻辑在 maintenance 模块
 
 use crate::maintenance::{self, Maintenance};
 use crate::state::AppState;
 use std::sync::Arc;
 
+/// 「有聚合器在转发」判定：任务据此改小批量并在批间歇息，代理请求最多多等一批
+fn proxy_busy(state: &AppState) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let servers = Arc::clone(&state.servers);
+    Arc::new(move || !servers.lock().unwrap_or_else(|p| p.into_inner()).is_empty())
+}
+
 /// 启动「压缩历史数据」：有聚合器在转发时自动改小批量并在批间歇息，
 /// 代理请求最多多等一批；可在配置页取消、续跑
 #[tauri::command]
 pub fn start_compress_messages(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let servers = Arc::clone(&state.servers);
-    let proxy_busy: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        !servers.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
-    });
     state.maintenance.start_compress(
         Arc::clone(&state.db),
-        proxy_busy,
+        proxy_busy(&state),
         maintenance::BACKFILL_LEVEL,
     )
+}
+
+/// 启动「回填会话归属」：给旧库消息归属会话并累加会话计数，节流规则同压缩；可取消、续跑
+#[tauri::command]
+pub fn start_session_backfill(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state
+        .maintenance
+        .start_session_backfill(Arc::clone(&state.db), proxy_busy(&state))
 }
 
 /// 启动「整理文件」：整理全程独占数据库连接，运行中的聚合器请求会挂起数分钟，

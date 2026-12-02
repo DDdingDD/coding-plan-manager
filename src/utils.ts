@@ -69,3 +69,46 @@ export function prettyJson(s: string): string {
 export function prettySse(s: string): string {
   return s;
 }
+
+/** HTTP 状态码对应的标签色 */
+export function statusColor(s: number): string {
+  return s >= 200 && s < 300 ? "green" : s === 401 ? "orange" : s >= 500 ? "red" : "default";
+}
+
+/** 会话键的短展示（uuid 只留前 8 位） */
+export function shortSessionKey(key: string): string {
+  return key.length > 12 ? `${key.slice(0, 8)}…` : key;
+}
+
+/** "YYYY-MM-DD HH:mm:ss" → Date（本地时间）；解析失败为 null */
+function parseDbTime(s: string): Date | null {
+  const d = new Date(s.replace(" ", "T"));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/** 会话时间范围：同一天只写一次日期；跨天各自带日期 */
+export function formatTimeRange(first: string, last: string): string {
+  const f = parseDbTime(first);
+  const l = parseDbTime(last);
+  if (!f || !l) return `${first} ~ ${last}`;
+  const hm = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const day = (d: Date) => `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  return f.toDateString() === l.toDateString()
+    ? `${day} ${hm(f)} ~ ${hm(l)}`
+    : `${day} ${hm(f)} ~ ${day(l)} ${hm(l)}`;
+}
+
+/** 会话首尾请求相隔的时长（天/小时/分） */
+export function formatSpan(first: string, last: string): string {
+  const f = parseDbTime(first);
+  const l = parseDbTime(last);
+  if (!f || !l) return "";
+  const m = Math.round((l.getTime() - f.getTime()) / 60000);
+  if (m < 1) return "";
+  if (m < 60) return `${m} 分钟`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} 小时${m % 60 ? ` ${m % 60} 分` : ""}`;
+  return `${Math.floor(h / 24)} 天 ${h % 24} 小时`;
+}

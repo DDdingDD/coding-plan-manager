@@ -1,7 +1,9 @@
 use crate::body::{self, BodyStore};
-use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OptionalExtension, Result, ToSql};
+use crate::session;
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result, ToSql};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -96,6 +98,8 @@ pub struct MessageRow {
     /// 冗余的关联名称，便于前端直接展示
     pub aggregator_name: Option<String>,
     pub plan_name: Option<String>,
+    /// 归属的会话键（session 模块）；无标识为空串
+    pub session_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +118,10 @@ pub struct NewMessage {
     pub cache_creation_tokens: i64,
     pub total_tokens: i64,
     pub duration_ms: i64,
+    /// 从请求体提取的会话键；为空且有前缀来源时继承来源行的键
+    pub session_key: String,
+    /// 首轮回合标题（仅在该会话首次出现时写入 sessions）
+    pub session_title: Option<String>,
 }
 
 /// 消息列表行：不含请求/响应体两个大字段（各上限 2MB），
@@ -137,6 +145,32 @@ pub struct MessageSummary {
     /// 冗余的关联名称，便于前端直接展示
     pub aggregator_name: Option<String>,
     pub plan_name: Option<String>,
+    /// 归属的会话键；无标识为空串
+    pub session_key: String,
+}
+
+/// 会话（同一任务的一组请求）的计数与摘要：列表页只读 sessions 小表，
+/// 不对 messages 做GROUP BY（body 列在记录中部，全表聚合是分钟级）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub aggregator_id: i64,
+    pub session_key: String,
+    /// 首轮回合的用户输入前 80 字；没取到为空串
+    pub title: String,
+    /// 该会话用过的模型（去重，按首次出现顺序）
+    pub models: Vec<String>,
+    pub first_at: String,
+    pub last_at: String,
+    pub first_id: i64,
+    pub last_id: i64,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_tokens: i64,
+    /// 冗余的关联名称，便于前端直接展示
+    pub aggregator_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -212,6 +246,18 @@ const STAT_INDEX_DDL: &[(&str, &str)] = &[
 /// 表达式须与查询逐字节一致才能命中
 const LEGACY_INDEX_DDL: &str =
     "CREATE INDEX idx_messages_legacy ON messages(id) WHERE typeof(request_body)='text'";
+
+/// 会话归属索引（见 session 模块）：会话内请求列表（等值 + 按 id 倒序）与「未识别出
+/// 会话的行数」都只扫索引项。session_key 打头使不带聚合器过滤的计数也能走索引；
+/// 该列在记录尾部且旧行全为 NULL，建索引只读记录头、不读 body 溢出页
+const SESSION_INDEX_DDL: &str =
+    "CREATE INDEX idx_messages_session ON messages(session_key, aggregator_id)";
+
+/// 「未归属会话」部分索引：收录 session_key 仍为 NULL（尚未回填）的行，仿
+/// idx_messages_legacy——待回填行的 O(1) 判定/计数/游标扫描不碰大表。
+/// 新写入的行永不写 NULL，日常写入零写放大
+const NOSESSION_INDEX_DDL: &str =
+    "CREATE INDEX idx_messages_nosession ON messages(id) WHERE session_key IS NULL";
 
 /// DDL 文本空白归一化后比较（sqlite_master 保留多行原文但会剥掉 IF NOT EXISTS）
 fn norm_sql(sql: &str) -> String {
@@ -311,7 +357,10 @@ fn init_schema(conn: &Connection) -> Result<()> {
             -- request_body/response_body 列声明仍为 TEXT：编码后的 BLOB 原样存储，
             -- 读取按存储类区分（TEXT = 旧库明文）
             req_ref_id        INTEGER,
-            req_prefix_len    INTEGER
+            req_prefix_len    INTEGER,
+            -- 会话键（见 session 模块）：NULL = 尚未回填；'' = 无标识；否则为 session_id。
+            -- 列在表尾：MSG_COLS 按位置取列，旧库经 ALTER 补列后的物理顺序与此一致
+            session_key       TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_messages_agg   ON messages(aggregator_id, id DESC);
@@ -321,6 +370,26 @@ fn init_schema(conn: &Connection) -> Result<()> {
         DROP INDEX IF EXISTS idx_messages_date;
         DROP INDEX IF EXISTS idx_messages_created;
         CREATE INDEX IF NOT EXISTS idx_agg_plans_agg  ON aggregator_plans(aggregator_id);
+
+        -- 会话计数器（按 aggregator_id + session_key 一行）：请求数与 token 在落库/
+        -- 回填时累加，标题与模型集只增不改。消息被清空时同范围的会话行一并删除
+        CREATE TABLE IF NOT EXISTS sessions (
+            aggregator_id      INTEGER NOT NULL,
+            session_key        TEXT NOT NULL,
+            title              TEXT NOT NULL DEFAULT '',
+            models             TEXT NOT NULL DEFAULT '',
+            first_at           TEXT NOT NULL,
+            last_at            TEXT NOT NULL,
+            first_id           INTEGER NOT NULL,
+            last_id            INTEGER NOT NULL,
+            requests           INTEGER NOT NULL DEFAULT 0,
+            prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+            completion_tokens  INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens       INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (aggregator_id, session_key)
+        );
 
         CREATE TABLE IF NOT EXISTS settings (
             key   TEXT PRIMARY KEY,
@@ -338,11 +407,14 @@ fn init_schema(conn: &Connection) -> Result<()> {
     }
     // 未压缩行部分索引（旧库首启在此建立：只读各行的记录头，不读 body 溢出页）
     ensure_index(conn, "idx_messages_legacy", LEGACY_INDEX_DDL)?;
+    // 会话归属索引：旧库首启建立时 session_key 全为 NULL，同样只读记录头
+    ensure_index(conn, "idx_messages_session", SESSION_INDEX_DDL)?;
+    ensure_index(conn, "idx_messages_nosession", NOSESSION_INDEX_DDL)?;
     Ok(())
 }
 
-/// 旧库增量迁移：缺列则补（messages 的 model/缓存 token 与引用列、coding_plans 的
-/// models、aggregators 的 current_plan_id）
+/// 旧库增量迁移：缺列则补（messages 的 model/缓存 token、引用列与会话键、
+/// coding_plans 的 models、aggregators 的 current_plan_id）
 fn migrate(conn: &Connection) -> Result<()> {
     let mut has: Vec<String> = Vec::new();
     {
@@ -372,6 +444,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     ensure_column(conn, "messages", "req_ref_id", "INTEGER")?;
     ensure_column(conn, "messages", "req_prefix_len", "INTEGER")?;
+    // 可空：NULL 表示尚未回填（旧库全部如此），回填任务据此挑行
+    ensure_column(conn, "messages", "session_key", "TEXT")?;
     ensure_column(conn, "coding_plans", "models", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "aggregators", "current_plan_id", "INTEGER")?;
     Ok(())
@@ -993,13 +1067,13 @@ pub fn stats_by_model(
 // 消息
 // ---------------------------------------------------------------------------
 
-/// get_message 的列集。两个 body 列排在统计列之前，引用两列追加在末尾（旧库经
-/// ALTER 补列后的物理顺序与此一致）
+/// get_message 的列集。两个 body 列排在统计列之前，引用两列与会话键追加在末尾
+/// （旧库经 ALTER 补列后的物理顺序与此一致）
 const MSG_COLS: &str = "m.id, m.aggregator_id, m.plan_id, m.method, m.path, m.status, \
                         m.request_body, m.response_body, m.model, m.prompt_tokens, \
                         m.completion_tokens, m.cache_read_tokens, m.cache_creation_tokens, \
                         m.total_tokens, m.duration_ms, m.created_at, \
-                        a.name, p.name, m.req_ref_id, m.req_prefix_len";
+                        a.name, p.name, m.req_ref_id, m.req_prefix_len, m.session_key";
 
 /// 落库的 body 列：原始字节 + 存储类是否为 BLOB（已编码；TEXT 为旧库明文）
 #[derive(Debug, Clone)]
@@ -1061,6 +1135,8 @@ struct RawMessage {
     plan_name: Option<String>,
     req_ref_id: Option<i64>,
     req_prefix_len: Option<i64>,
+    /// 未回填的旧行为 NULL，读出按空串（无标识）处理
+    session_key: String,
 }
 
 fn row_to_raw(row: &rusqlite::Row) -> Result<RawMessage> {
@@ -1085,6 +1161,7 @@ fn row_to_raw(row: &rusqlite::Row) -> Result<RawMessage> {
         plan_name: row.get(17)?,
         req_ref_id: row.get(18)?,
         req_prefix_len: row.get(19)?,
+        session_key: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
     })
 }
 
@@ -1183,6 +1260,15 @@ fn resolve_request(
     Ok(out)
 }
 
+/// 按主键还原一行的完整请求体（沿引用链回溯 + 逐层解压，开销与引用深度成正比）。
+/// 行不存在 → None。只解请求体，不碰响应体
+fn resolve_request_by_id(conn: &Connection, id: i64) -> Result<Option<String>> {
+    match fetch_request(conn, id)? {
+        Some((body, r, p)) => resolve_request(conn, &body, r, p).map(Some),
+        None => Ok(None),
+    }
+}
+
 fn to_message_row(conn: &Connection, raw: RawMessage) -> Result<MessageRow> {
     let RawMessage {
         id,
@@ -1205,6 +1291,7 @@ fn to_message_row(conn: &Connection, raw: RawMessage) -> Result<MessageRow> {
         plan_name,
         req_ref_id,
         req_prefix_len,
+        session_key,
     } = raw;
     Ok(MessageRow {
         id,
@@ -1225,6 +1312,7 @@ fn to_message_row(conn: &Connection, raw: RawMessage) -> Result<MessageRow> {
         created_at,
         aggregator_name,
         plan_name,
+        session_key,
     })
 }
 
@@ -1233,7 +1321,7 @@ fn to_message_row(conn: &Connection, raw: RawMessage) -> Result<MessageRow> {
 const MSG_SUMMARY_COLS: &str = "m.id, m.aggregator_id, m.plan_id, m.method, m.path, m.status, \
                                 m.model, m.prompt_tokens, m.completion_tokens, \
                                 m.cache_read_tokens, m.cache_creation_tokens, m.total_tokens, \
-                                m.duration_ms, m.created_at, a.name, p.name";
+                                m.duration_ms, m.created_at, a.name, p.name, m.session_key";
 
 fn row_to_summary(row: &rusqlite::Row) -> Result<MessageSummary> {
     Ok(MessageSummary {
@@ -1253,6 +1341,7 @@ fn row_to_summary(row: &rusqlite::Row) -> Result<MessageSummary> {
         created_at: row.get(13)?,
         aggregator_name: row.get(14)?,
         plan_name: row.get(15)?,
+        session_key: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
     })
 }
 
@@ -1261,12 +1350,16 @@ fn row_to_summary(row: &rusqlite::Row) -> Result<MessageSummary> {
 ///
 /// 两个 body 按 body 模块的格式编码后落库；请求体相对近期同聚合器的请求体只存
 /// 新增后缀（前缀增量）。store 是近期请求体缓存，须在持有数据库锁期间调用，
-/// 锁序恒为 DB → store
+/// 锁序恒为 DB → store。
+///
+/// 会话归属：请求体没有会话键（count_tokens 等）但建立了前缀引用时，继承来源行
+/// 登记在 store 里的键；有键则累加 sessions 计数（失败只记日志，不影响落库）。
+/// 返回 (行 id, created_at, 生效的会话键)
 pub fn insert_message(
     conn: &Connection,
     msg: &NewMessage,
     store: &BodyStore,
-) -> Result<(i64, String)> {
+) -> Result<(i64, String, String)> {
     let created = now_str();
     let req = msg.request_body.as_bytes();
     let mut enc = body::Encoder::new(body::ONLINE_LEVEL);
@@ -1283,14 +1376,22 @@ pub fn insert_message(
         }
         _ => (enc.encode(req), None, None),
     };
+    let session_key = if msg.session_key.is_empty() {
+        ref_id
+            .and_then(|rid| store.session_key(msg.aggregator_id, rid))
+            .map(|k| k.to_string())
+            .unwrap_or_default()
+    } else {
+        msg.session_key.clone()
+    };
     let resp_blob = enc.encode(msg.response_body.as_bytes());
     conn.execute(
         "INSERT INTO messages (aggregator_id, plan_id, method, path, status, request_body,
                                response_body, model, prompt_tokens, completion_tokens,
                                cache_read_tokens, cache_creation_tokens,
                                total_tokens, duration_ms, created_at,
-                               req_ref_id, req_prefix_len)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                               req_ref_id, req_prefix_len, session_key)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             msg.aggregator_id,
             msg.plan_id,
@@ -1308,12 +1409,88 @@ pub fn insert_message(
             msg.duration_ms,
             &created,
             ref_id,
-            prefix_len
+            prefix_len,
+            session_key
         ],
     )?;
     let id = conn.last_insert_rowid();
-    store.push(msg.aggregator_id, id, Arc::from(req), depth);
-    Ok((id, created))
+    store.push(msg.aggregator_id, id, Arc::from(req), depth, &session_key);
+    if !session_key.is_empty() {
+        if let Err(e) = upsert_session(
+            conn,
+            msg.aggregator_id,
+            &session_key,
+            msg.session_title.as_deref(),
+            &msg.model,
+            id,
+            &created,
+            &token_counts(
+                msg.prompt_tokens,
+                msg.completion_tokens,
+                msg.cache_read_tokens,
+                msg.cache_creation_tokens,
+                msg.total_tokens,
+            ),
+        ) {
+            eprintln!("[cpm] 会话计数累加失败: {e}");
+        }
+    }
+    Ok((id, created, session_key))
+}
+
+/// 会话计数行的 token 五项（prompt/completion/cache_read/cache_creation/total）
+fn token_counts(prompt: i64, completion: i64, cache_read: i64, cache_creation: i64, total: i64) -> [i64; 5] {
+    [prompt, completion, cache_read, cache_creation, total]
+}
+
+/// 累加会话计数（展示用）：请求数 +1、五项 token 累加、时间范围与 id 范围取并集；
+/// 标题只在会话行标题为空时写入，模型集追加去重。
+/// 在线落库与历史回填共用；每行恰好调用一次（回填按 session_key IS NULL 挑行，幂等）
+fn upsert_session(
+    conn: &Connection,
+    aggregator_id: i64,
+    key: &str,
+    title: Option<&str>,
+    model: &str,
+    id: i64,
+    created: &str,
+    tokens: &[i64; 5],
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (aggregator_id, session_key, title, models, first_at, last_at,
+                                first_id, last_id, requests, prompt_tokens, completion_tokens,
+                                cache_read_tokens, cache_creation_tokens, total_tokens)
+         VALUES (?1,?2,?3,?4,?5,?5,?6,?6,1,?7,?8,?9,?10,?11)
+         ON CONFLICT(aggregator_id, session_key) DO UPDATE SET
+           title = CASE WHEN sessions.title='' THEN excluded.title ELSE sessions.title END,
+           models = CASE WHEN excluded.models='' OR instr(','||sessions.models||',', ','||excluded.models||',')>0
+                         THEN sessions.models
+                         ELSE sessions.models||CASE WHEN sessions.models='' THEN '' ELSE ',' END||excluded.models END,
+           first_at = MIN(sessions.first_at, excluded.first_at),
+           last_at  = MAX(sessions.last_at, excluded.last_at),
+           first_id = MIN(sessions.first_id, excluded.first_id),
+           last_id  = MAX(sessions.last_id, excluded.last_id),
+           requests = sessions.requests + 1,
+           prompt_tokens = sessions.prompt_tokens + excluded.prompt_tokens,
+           completion_tokens = sessions.completion_tokens + excluded.completion_tokens,
+           cache_read_tokens = sessions.cache_read_tokens + excluded.cache_read_tokens,
+           cache_creation_tokens = sessions.cache_creation_tokens + excluded.cache_creation_tokens,
+           total_tokens = sessions.total_tokens + excluded.total_tokens",
+        params![
+            aggregator_id,
+            key,
+            title.unwrap_or(""),
+            model,
+            created,
+            id,
+            tokens[0],
+            tokens[1],
+            tokens[2],
+            tokens[3],
+            tokens[4]
+        ],
+    )?;
+    Ok(())
 }
 
 /// 引用来源行是否仍在库中且属于同一聚合器。引用只在同聚合器内建立，
@@ -1414,16 +1591,24 @@ pub fn list_messages(
 
 /// 清空消息。引用只在同聚合器内建立，所以按聚合器清空删掉的一定是完整的引用闭包，
 /// 幸存行不需要改写。store 是近期请求体缓存：须与 DELETE 同处持锁区间一并清理，
-/// 否则被删的行还可能被新行选作前缀来源
+/// 否则被删的行还可能被新行选作前缀来源。同范围的会话计数行一并删除（同一事务）
 pub fn clear_messages(
     conn: &Connection,
     aggregator_id: Option<i64>,
     store: &BodyStore,
 ) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
     let n = match aggregator_id {
-        Some(id) => conn.execute("DELETE FROM messages WHERE aggregator_id=?1", params![id])?,
-        None => conn.execute("DELETE FROM messages", [])?,
+        Some(id) => {
+            tx.execute("DELETE FROM sessions WHERE aggregator_id=?1", params![id])?;
+            tx.execute("DELETE FROM messages WHERE aggregator_id=?1", params![id])?
+        }
+        None => {
+            tx.execute("DELETE FROM sessions", [])?;
+            tx.execute("DELETE FROM messages", [])?
+        }
     };
+    tx.commit()?;
     match aggregator_id {
         Some(id) => store.remove_aggregator(id),
         None => store.clear(),
@@ -1453,6 +1638,285 @@ pub fn legacy_message_count(conn: &Connection) -> Result<i64> {
 }
 
 // ---------------------------------------------------------------------------
+// 会话（按任务分组查看）
+// ---------------------------------------------------------------------------
+
+const SESSION_COLS: &str = "s.aggregator_id, s.session_key, s.title, s.models, s.first_at, \
+                            s.last_at, s.first_id, s.last_id, s.requests, s.prompt_tokens, \
+                            s.completion_tokens, s.cache_read_tokens, s.cache_creation_tokens, \
+                            s.total_tokens, a.name";
+
+fn row_to_session(row: &rusqlite::Row) -> Result<SessionSummary> {
+    Ok(SessionSummary {
+        aggregator_id: row.get(0)?,
+        session_key: row.get(1)?,
+        title: row.get(2)?,
+        // 逗号分隔的模型集 → 数组
+        models: split_models(&row.get::<_, String>(3)?),
+        first_at: row.get(4)?,
+        last_at: row.get(5)?,
+        first_id: row.get(6)?,
+        last_id: row.get(7)?,
+        requests: row.get(8)?,
+        prompt_tokens: row.get(9)?,
+        completion_tokens: row.get(10)?,
+        cache_read_tokens: row.get(11)?,
+        cache_creation_tokens: row.get(12)?,
+        total_tokens: row.get(13)?,
+        aggregator_name: row.get(14)?,
+    })
+}
+
+/// 会话查询的 WHERE 子句与绑定值：可按聚合器过滤、按标题包含 / 键前缀搜索
+fn session_where(aggregator_id: Option<i64>, search: Option<&str>) -> (String, Vec<Value>) {
+    let mut conds: Vec<String> = Vec::new();
+    let mut bind: Vec<Value> = Vec::new();
+    if let Some(a) = aggregator_id {
+        bind.push(Value::Integer(a));
+        conds.push(format!("s.aggregator_id=?{}", bind.len()));
+    }
+    if let Some(s) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        bind.push(Value::Text(format!("%{s}%")));
+        let title_param = bind.len();
+        bind.push(Value::Text(s.to_string()));
+        conds.push(format!(
+            "(s.title LIKE ?{title_param} OR s.session_key LIKE ?{}||'%')",
+            bind.len()
+        ));
+    }
+    let sql = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
+    (sql, bind)
+}
+
+/// 分页列出会话（最近有请求的在前），返回 (总数, 本页数据)。只查 sessions 小表
+pub fn list_sessions(
+    conn: &Connection,
+    aggregator_id: Option<i64>,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<SessionSummary>)> {
+    let (where_sql, bind) = session_where(aggregator_id, search);
+    let total = conn.query_row(
+        &format!("SELECT COUNT(*) FROM sessions s{where_sql}"),
+        params_from_iter(bind.iter()),
+        |r| r.get::<_, i64>(0),
+    )?;
+    let sql = format!(
+        "SELECT {SESSION_COLS} FROM sessions s
+         LEFT JOIN aggregators a ON a.id = s.aggregator_id
+         {where_sql}
+         ORDER BY s.last_id DESC LIMIT ?{} OFFSET ?{}",
+        bind.len() + 1,
+        bind.len() + 2
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut all: Vec<Value> = bind.clone();
+    all.push(Value::Integer(limit));
+    all.push(Value::Integer(offset));
+    let rows = stmt.query_map(params_from_iter(all.iter()), row_to_session)?;
+    let items = rows.collect::<Result<Vec<_>>>()?;
+    Ok((total, items))
+}
+
+pub fn get_session(
+    conn: &Connection,
+    aggregator_id: i64,
+    session_key: &str,
+) -> Result<Option<SessionSummary>> {
+    let sql = format!(
+        "SELECT {SESSION_COLS} FROM sessions s
+         LEFT JOIN aggregators a ON a.id = s.aggregator_id
+         WHERE s.aggregator_id=?1 AND s.session_key=?2"
+    );
+    Ok(conn
+        .query_row(&sql, params![aggregator_id, session_key], row_to_session)
+        .optional()?)
+}
+
+/// 会话内请求清单的 SQL（计数 / 列表）。两列等值 + rowid 倒序，走 idx_messages_session；
+/// 单测用 EXPLAIN 把关（session_queries_hit_indexes）
+const SESSION_MSG_COUNT_SQL: &str =
+    "SELECT COUNT(*) FROM messages WHERE aggregator_id=?1 AND session_key=?2";
+const SESSION_MSG_LIST_SQL: &str = "SELECT {COLS} FROM messages m
+         LEFT JOIN aggregators a ON a.id = m.aggregator_id
+         LEFT JOIN coding_plans p ON p.id = m.plan_id
+         WHERE m.aggregator_id=?1 AND m.session_key=?2
+         ORDER BY m.id DESC LIMIT ?3 OFFSET ?4";
+
+/// 某会话内的消息（按 id 倒序，不含请求/响应体），返回 (总数, 本页数据)
+pub fn list_session_messages(
+    conn: &Connection,
+    aggregator_id: i64,
+    session_key: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<MessageSummary>)> {
+    let total = conn.query_row(
+        SESSION_MSG_COUNT_SQL,
+        params![aggregator_id, session_key],
+        |r| r.get::<_, i64>(0),
+    )?;
+    let sql = SESSION_MSG_LIST_SQL.replace("{COLS}", MSG_SUMMARY_COLS);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![aggregator_id, session_key, limit, offset], row_to_summary)?;
+    let items = rows.collect::<Result<Vec<_>>>()?;
+    Ok((total, items))
+}
+
+/// 「未识别出会话的行数」SQL（全库 / 按聚合器），只扫 idx_messages_session 的索引项
+const UNGROUPED_COUNT_SQL: (&str, &str) = (
+    "SELECT COUNT(*) FROM messages WHERE session_key=''",
+    "SELECT COUNT(*) FROM messages WHERE session_key='' AND aggregator_id=?1",
+);
+
+pub fn ungrouped_message_count(conn: &Connection, aggregator_id: Option<i64>) -> Result<i64> {
+    // Option 作为迭代器：None 时不绑定任何参数，与无占位符的 SQL 匹配
+    let sql = match aggregator_id {
+        Some(_) => UNGROUPED_COUNT_SQL.1,
+        None => UNGROUPED_COUNT_SQL.0,
+    };
+    Ok(conn.query_row(sql, params_from_iter(aggregator_id), |r| r.get(0))?)
+}
+
+/// 游标之后是否还有未归属会话（session_key IS NULL）的行：走部分索引，O(1)。
+/// INDEXED BY 强制走 idx_messages_nosession：IS NULL 也是 idx_messages_session 首列的
+/// 等值条件，planner 会选它（回填中要扫完全部 NULL 段再按 id 过滤）
+pub fn has_pending_session_rows(conn: &Connection, after_id: i64) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM messages INDEXED BY idx_messages_nosession
+             WHERE id > ?1 AND session_key IS NULL LIMIT 1",
+            params![after_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// 尚未回填会话归属的行数：只数 idx_messages_nosession 的索引项，不碰大表
+pub fn session_pending_count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM messages INDEXED BY idx_messages_nosession
+         WHERE session_key IS NULL",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// 回填扫描：按 id 游标取待归属行。INDEXED BY 同上——idx_messages_nosession 以 id 有序，
+/// 范围查找直达且无需排序；走 idx_messages_session 则每批都把全部 NULL 段扫一遍再排序
+const SESSION_SCAN_SQL: &str = "SELECT id, aggregator_id, req_ref_id, model, created_at, prompt_tokens,
+        completion_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, request_body
+     FROM messages INDEXED BY idx_messages_nosession
+     WHERE id > ?1 AND session_key IS NULL ORDER BY id LIMIT ?2";
+
+/// 对话回放的源行：会话最近一条主循环请求的完整请求体与响应体
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptRow {
+    pub message_id: i64,
+    pub created_at: String,
+    pub model: String,
+    pub request_body: String,
+    pub response_body: String,
+    /// 选片说明：更新的请求因请求体被截断/损坏无法解析而跳过时，告知回放基于哪一条
+    pub note: Option<String>,
+}
+
+/// 回放选片时最多检查的候选数：自新向旧逐条还原请求体判定，正常第一条就命中；
+/// 只有请求体全部被截断/损坏的会话才会走到上限
+const TRANSCRIPT_MAX_CANDIDATES: i64 = 64;
+
+/// 取会话的对话回放源：自新向旧找第一条成功、非 count_tokens、承载主循环对话的请求
+/// （见 session::is_main_conversation）。落库副本被 2MB 截断的请求体解析不出、会被
+/// 跳过，因此超长会话回放的是最近一条**完整**的请求（note 说明跳过了几条）。
+/// 没有主循环请求时退到最新一条 messages 非空的请求；都没有 → None
+pub fn get_session_transcript(
+    conn: &Connection,
+    aggregator_id: i64,
+    session_key: &str,
+) -> Result<Option<TranscriptRow>> {
+    // 候选只取 body 之前的列（不读溢出页）
+    let candidates: Vec<(i64, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, model, created_at FROM messages
+             WHERE aggregator_id=?1 AND session_key=?2 AND status>=200 AND status<300
+               AND path NOT LIKE '%count_tokens%'
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![aggregator_id, session_key, TRANSCRIPT_MAX_CANDIDATES],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        rows.collect::<Result<_>>()?
+    };
+    // 自新向旧：先找主循环请求；解析不出的（被截断）计数，用来说明回放基于哪一条；
+    // 都不是主循环时退到最新一条可解析出对话历史的请求
+    let mut truncated = 0_u64;
+    let mut fallback: Option<(i64, String, String, String)> = None;
+    for (id, model, created_at) in candidates {
+        let Some(body) = resolve_request_by_id(conn, id)? else {
+            continue;
+        };
+        if session::is_main_conversation(&body) {
+            let note = (truncated > 0).then(|| {
+                format!("更新的 {truncated} 条请求的请求体超过落库上限被截断、无法解析，回放基于请求 #{id}")
+            });
+            return Ok(Some(transcript_row(conn, id, model, created_at, body, note)?));
+        }
+        if !session::has_messages(&body) {
+            truncated += 1;
+        } else if fallback.is_none() {
+            fallback = Some((id, model, created_at, body));
+        }
+    }
+    let Some((id, model, created_at, body)) = fallback else {
+        return Ok(None);
+    };
+    Ok(Some(transcript_row(
+        conn,
+        id,
+        model,
+        created_at,
+        body,
+        Some(format!(
+            "该会话没有可解析的主循环请求，回放基于请求 #{id} 的对话历史"
+        )),
+    )?))
+}
+
+/// 读源行的响应体并拼成回放源（点查单行）
+fn transcript_row(
+    conn: &Connection,
+    id: i64,
+    model: String,
+    created_at: String,
+    request_body: String,
+    note: Option<String>,
+) -> Result<TranscriptRow> {
+    let response_body = conn
+        .query_row(
+            "SELECT response_body FROM messages WHERE id=?1",
+            params![id],
+            |r| StoredBody::from_row(r, 0).map(|b| b.to_text()),
+        )
+        .optional()?
+        .unwrap_or_default();
+    Ok(TranscriptRow {
+        message_id: id,
+        created_at,
+        model,
+        request_body,
+        response_body,
+        note,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 存储：页级统计 / 历史消息回填压缩 / 文件整理
 // ---------------------------------------------------------------------------
 
@@ -1465,6 +1929,8 @@ pub struct StorageStats {
     pub freelist_count: i64,
     /// 仍为明文（未压缩）的消息行数
     pub legacy_rows: i64,
+    /// 尚未回填会话归属（session_key IS NULL）的消息行数
+    pub session_pending_rows: i64,
 }
 
 impl StorageStats {
@@ -1488,6 +1954,7 @@ pub fn storage_stats(conn: &Connection) -> Result<StorageStats> {
         page_count: pragma("page_count")?,
         freelist_count: pragma("freelist_count")?,
         legacy_rows: legacy_message_count(conn)?,
+        session_pending_rows: session_pending_count(conn)?,
     })
 }
 
@@ -1567,7 +2034,7 @@ pub fn compress_batch(
             let resp_blob = enc.encode(&resp.bytes);
             step.bytes_out += req_blob.len() + resp_blob.len();
             pending.push((id, req_blob, ref_id, prefix_len, resp_blob));
-            cache.push(aggregator_id, id, Arc::from(body), depth);
+            cache.push(aggregator_id, id, Arc::from(body), depth, "");
             step.cursor = id;
             step.rows += 1;
         }
@@ -1581,6 +2048,160 @@ pub fn compress_batch(
     }
     tx.commit()?;
     step.finished = !has_legacy_rows(conn, step.cursor)?;
+    Ok(step)
+}
+
+/// 一批会话回填的结果。cursor 按 id 单调推进，重复调用直到 finished
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionStep {
+    /// 本批处理到的最后一行 id（下一批从它之后继续；本批无行则原样返回）
+    pub cursor: i64,
+    /// 本批归属的行数
+    pub rows: usize,
+    /// 本批读过的请求体存储态字节数（预算计账用）
+    pub bytes: usize,
+    /// cursor 之后已没有待回填行
+    pub finished: bool,
+}
+
+/// 回填一批会话归属：给 session_key 仍为 NULL 的行提取会话键并累加 sessions 计数。
+/// 只改 session_key 一列，不改动请求/响应体。
+///
+/// - 按 id 升序每次最多 max_rows 行、约 max_bytes 字节（至少一行），单次持锁时间
+///   有界；须在持有数据库锁期间调用。
+/// - 整批一个事务：中途出错整体回滚、可续跑；已处理的行离开 idx_messages_nosession，
+///   不会被二次处理（幂等）。
+/// - 只解每行自身那一层请求体：会话键在请求体尾部，增量行的后缀里通常就有
+///   metadata；没有则继承来源行的键（来源行 id 必然更小、已被处理）。
+///   标题要判定首轮回合、需完整请求体，仅在会话行尚无标题时每会话还原一次
+pub fn session_batch(
+    conn: &Connection,
+    cursor: i64,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<SessionStep> {
+    struct Pending {
+        id: i64,
+        aggregator_id: i64,
+        key: String,
+        title: Option<String>,
+        model: String,
+        created_at: String,
+        tokens: [i64; 5],
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut step = SessionStep {
+        cursor,
+        ..Default::default()
+    };
+    // 先读完一批再写：UPDATE 会让行离开正在扫描的部分索引，不在扫描途中做
+    let mut pending: Vec<Pending> = Vec::new();
+    // 本批内已探过/已知有标题的会话（避免同一会话的多行各还原一次完整请求体）
+    let mut probed: HashSet<(i64, String)> = HashSet::new();
+    let mut titled: HashSet<(i64, String)> = HashSet::new();
+    // 本批各行的归属结果：写阶段在整批读完之后，同批里更早的行在库中还是 NULL，
+    // 增量行的来源行若在本批，继承要从这里拿
+    let mut attributed: HashMap<i64, String> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(SESSION_SCAN_SQL)?;
+        let mut rows = stmt.query(params![cursor, max_rows.max(1) as i64])?;
+        while let Some(row) = rows.next()? {
+            let stored = StoredBody::from_row(row, 10)?;
+            // 至少处理一行，否则游标推不动、任务无法前进
+            if !pending.is_empty() && step.bytes + stored.bytes.len() > max_bytes {
+                break;
+            }
+            step.bytes += stored.bytes.len();
+            let id: i64 = row.get(0)?;
+            let aggregator_id: i64 = row.get(1)?;
+            let ref_id: Option<i64> = row.get(2)?;
+            // 解不开（数据损坏）按无标识处理，不让一行卡住整个任务
+            let own = stored
+                .decode()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            // 定位提取：整条行直接得键与标题；增量行只有后缀，键在尾部通常仍在，
+            // 标题需完整请求体（见下）。后缀里也没有键 → 继承来源行
+            let info = session::inspect(&own);
+            let (mut key, mut title) = (info.key, info.title);
+            let sk = (aggregator_id, key.clone());
+            if key.is_empty() {
+                if let Some(rid) = ref_id {
+                    // 来源行 id 更小、必在本行之前处理：本批的看 attributed，更早批的已写入库
+                    key = match attributed.get(&rid) {
+                        Some(k) => k.clone(),
+                        None => tx
+                            .query_row(
+                                "SELECT session_key FROM messages WHERE id=?1",
+                                params![rid],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .optional()?
+                            .flatten()
+                            .unwrap_or_default(),
+                    };
+                }
+            } else if title.is_some() {
+                // 本行给出了标题：同会话后续行不必再探
+                titled.insert(sk);
+            } else if ref_id.is_some() && !titled.contains(&sk) && probed.insert(sk.clone()) {
+                // 增量行的后缀里没有 messages 头、判不出标题：会话行尚无标题时还原一次完整请求体
+                // （整条行的标题上面已判定过；每会话每批最多还原一次）
+                let has_title = tx
+                    .query_row(
+                        "SELECT title FROM sessions WHERE aggregator_id=?1 AND session_key=?2",
+                        params![aggregator_id, key.as_str()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .is_some_and(|t| !t.is_empty());
+                if has_title {
+                    titled.insert(sk);
+                } else {
+                    title = resolve_request_by_id(&tx, id)?
+                        .and_then(|full| session::inspect(&full).title);
+                }
+            }
+            step.cursor = id;
+            step.rows += 1;
+            attributed.insert(id, key.clone());
+            pending.push(Pending {
+                id,
+                aggregator_id,
+                key,
+                title,
+                model: row.get(3)?,
+                created_at: row.get(4)?,
+                tokens: [
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ],
+            });
+        }
+    }
+    for p in &pending {
+        tx.execute(
+            "UPDATE messages SET session_key=?1 WHERE id=?2 AND session_key IS NULL",
+            params![p.key.as_str(), p.id],
+        )?;
+        if !p.key.is_empty() {
+            upsert_session(
+                &tx,
+                p.aggregator_id,
+                &p.key,
+                p.title.as_deref(),
+                &p.model,
+                p.id,
+                &p.created_at,
+                &p.tokens,
+            )?;
+        }
+    }
+    tx.commit()?;
+    step.finished = !has_pending_session_rows(conn, step.cursor)?;
     Ok(step)
 }
 
@@ -1717,6 +2338,8 @@ mod tests {
                 cache_creation_tokens: 0,
                 total_tokens: 3,
                 duration_ms: 10,
+                session_key: String::new(),
+                session_title: None,
             },
             &BodyStore::new(),
         )
@@ -1793,6 +2416,8 @@ mod tests {
                     cache_creation_tokens: 20,
                     total_tokens: 75,
                     duration_ms: 3,
+                    session_key: String::new(),
+                    session_title: None,
                 },
                 &BodyStore::new(),
             )
@@ -1901,8 +2526,25 @@ mod tests {
         ] {
             assert!(msg.iter().any(|x| x == c), "迁移后 messages 应有列 {c}");
         }
-        // 引用两列追加在末尾（与新建表的列序一致，MSG_COLS 按此取列）
-        assert_eq!(msg.last().unwrap(), "req_prefix_len");
+        // 引用两列与会话键依次追加在末尾（与新建表的列序一致，MSG_COLS 按此取列）
+        let n = msg.len();
+        assert_eq!(&msg[n - 3..], ["req_ref_id", "req_prefix_len", "session_key"]);
+        // 旧库全部行尚未回填会话归属：部分索引收录、会话键读出为空串
+        assert_eq!(session_pending_count(&conn).unwrap(), 1);
+        assert!(has_pending_session_rows(&conn, 0).unwrap());
+        // 回填的 O(1) 判定与游标扫描（按 id 有序、免排序）走部分索引而非
+        // idx_messages_session 的 NULL 段（IS NULL 也是其首列的等值条件）
+        for sql in [
+            "SELECT 1 FROM messages INDEXED BY idx_messages_nosession WHERE id > 3 AND session_key IS NULL LIMIT 1",
+            "SELECT COUNT(*) FROM messages INDEXED BY idx_messages_nosession WHERE session_key IS NULL",
+            // 占位符填上字面量（EXPLAIN QUERY PLAN 不绑定参数）
+            &SESSION_SCAN_SQL.replace("?1", "3").replace("?2", "8"),
+        ] {
+            let plan = plan_of(&conn, sql);
+            assert!(plan.contains("idx_messages_nosession"), "{sql} -> {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql} -> {plan}");
+        }
+        assert_eq!(get_message(&conn, 1).unwrap().unwrap().session_key, "");
         for (name, _) in STAT_INDEX_DDL {
             let exists = conn
                 .query_row(
@@ -1951,6 +2593,8 @@ mod tests {
                     cache_creation_tokens: 20,
                     total_tokens: 75,
                     duration_ms: 3,
+                    session_key: String::new(),
+                    session_title: None,
                 },
                 &BodyStore::new(),
             )
@@ -2034,6 +2678,8 @@ mod tests {
                     cache_creation_tokens: 0,
                     total_tokens: total,
                     duration_ms: 1,
+                    session_key: String::new(),
+                    session_title: None,
                 },
                 &BodyStore::new(),
             )
@@ -2103,6 +2749,8 @@ mod tests {
                     cache_creation_tokens: 0,
                     total_tokens: total,
                     duration_ms: 1,
+                    session_key: String::new(),
+                    session_title: None,
                 },
                 &BodyStore::new(),
             )
@@ -2231,6 +2879,8 @@ mod tests {
                     cache_creation_tokens: 0,
                     total_tokens: prompt + completion,
                     duration_ms: 1,
+                    session_key: String::new(),
+                    session_title: None,
                 },
                 created.to_string(),
             )
@@ -2420,6 +3070,8 @@ mod tests {
             cache_creation_tokens: 0,
             total_tokens: 2,
             duration_ms: 1,
+            session_key: String::new(),
+            session_title: None,
         }
     }
 
@@ -2914,5 +3566,386 @@ mod tests {
         assert_eq!(s.freelist_count, 0);
         assert!(s.file_bytes() < before.file_bytes());
         assert_eq!(list_messages(&conn, None, 100, 0).unwrap().0, total);
+    }
+
+    // -----------------------------------------------------------------------
+    // 会话归属
+    // -----------------------------------------------------------------------
+
+    /// 带会话标识的请求体：system 打头（可大可小，用于制造前缀关系），metadata 在尾部
+    fn sess_body(sys: &str, messages: &str, sess: Option<&str>) -> String {
+        let meta = match sess {
+            Some(s) => format!(r#","metadata":{{"user_id":"{{\"session_id\":\"{s}\"}}"}}"#),
+            None => String::new(),
+        };
+        format!(r#"{{"system":"{sys}","messages":[{messages}]{meta}}}"#)
+    }
+
+    /// 带工具定义的主循环请求体
+    fn main_body(sys: &str, messages: &str, sess: Option<&str>) -> String {
+        let body = sess_body(sys, messages, sess);
+        body.replace(r#","metadata":"#, r#","tools":[{"name":"Bash","input_schema":{"type":"object"}}],"metadata":"#)
+    }
+
+    const FIRST_TURN: &str = r#"{"role":"user","content":"帮我修复登录 bug"}"#;
+    const SECOND_TURN: &str = r#"{"role":"user","content":"帮我修复登录 bug"},{"role":"assistant","content":"好的"},{"role":"user","content":"继续"}"#;
+    const THIRD_TURN: &str = r#"{"role":"user","content":"帮我修复登录 bug"},{"role":"assistant","content":"好的"},{"role":"user","content":"继续"},{"role":"assistant","content":"好的"},{"role":"user","content":"第三问"}"#;
+
+    fn session_row(conn: &Connection, id: i64) -> String {
+        get_message(conn, id).unwrap().unwrap().session_key
+    }
+
+    #[test]
+    fn insert_message_attributes_session_and_counts() {
+        let conn = mem();
+        let a1 =
+            create_aggregator(&conn, "g1", 8300, "cpm-x", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let a2 =
+            create_aggregator(&conn, "g2", 8301, "cpm-y", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let store = BodyStore::new();
+        let sys = filler(32 * 1024, 0);
+
+        // 会话 A（a1）：首轮（整条，带标题）→ 第二轮（增量行，换了模型）→ count_tokens
+        // （无 metadata，前缀来源是第二轮 → 继承键）
+        let mut first = new_msg(a1.id, &sess_body(&sys, FIRST_TURN, Some("sess-a")), "r");
+        first.session_key = "sess-a".into();
+        first.session_title = Some("帮我修复登录 bug".into());
+        let id1 = insert_message(&conn, &first, &store).unwrap().0;
+        let mut second = new_msg(a1.id, &sess_body(&sys, SECOND_TURN, Some("sess-a")), "r");
+        second.session_key = "sess-a".into();
+        second.model = "glm-4.6".into();
+        second.total_tokens = 10;
+        let id2 = insert_message(&conn, &second, &store).unwrap().0;
+        let count_tokens = new_msg(a1.id, &sess_body(&sys, SECOND_TURN, None), "r");
+        let (id3, _, key3) = insert_message(&conn, &count_tokens, &store).unwrap();
+        assert_eq!(key3, "sess-a", "无键请求继承前缀来源行的键");
+        // 另一个聚合器上的同键会话：各自计数、各自取标题
+        let mut other = new_msg(a1.id, &sess_body(&sys, FIRST_TURN, Some("sess-a")), "r");
+        other.aggregator_id = a2.id;
+        other.session_key = "sess-a".into();
+        other.session_title = Some("帮我修复登录 bug".into());
+        let id4 = insert_message(&conn, &other, &store).unwrap().0;
+        // 无标识也不成前缀 → 未识别
+        let loner = new_msg(a1.id, &sess_body("short", FIRST_TURN, None), "r");
+        let (_, _, key5) = insert_message(&conn, &loner, &store).unwrap();
+        assert_eq!(key5, "");
+
+        let (total, _) = list_sessions(&conn, None, None, 10, 0).unwrap();
+        assert_eq!(total, 2, "同键不同聚合器是两个会话");
+        let s = get_session(&conn, a1.id, "sess-a").unwrap().unwrap();
+        assert_eq!(s.title, "帮我修复登录 bug", "标题取首轮");
+        assert_eq!(s.models, ["glm-4.7", "glm-4.6"], "模型集按首次出现去重");
+        assert_eq!(s.requests, 3);
+        assert_eq!((s.first_id, s.last_id), (id1, id3));
+        assert_eq!(s.total_tokens, 2 + 10 + 2);
+        assert_eq!(s.aggregator_name.as_deref(), Some("g1"));
+        assert!(s.first_at <= s.last_at);
+        for id in [id1, id2, id3, id4] {
+            assert_eq!(session_row(&conn, id), "sess-a");
+        }
+        let s2 = get_session(&conn, a2.id, "sess-a").unwrap().unwrap();
+        assert_eq!(s2.requests, 1);
+        assert_eq!(s2.title, "帮我修复登录 bug");
+
+        // 会话内清单：按 id 倒序、分页、摘要带键
+        let (n, items) = list_session_messages(&conn, a1.id, "sess-a", 10, 0).unwrap();
+        assert_eq!((n, items.len()), (3, 3));
+        assert_eq!((items[0].id, items[2].id), (id3, id1));
+        assert!(items.iter().all(|m| m.session_key == "sess-a"));
+        let (n, items) = list_session_messages(&conn, a1.id, "sess-a", 2, 2).unwrap();
+        assert_eq!((n, items.len()), (3, 1));
+        assert_eq!(items[0].id, id1);
+        // 平铺列表的摘要同样带键
+        let (_, flat) = list_messages(&conn, None, 10, 0).unwrap();
+        assert_eq!(flat.iter().filter(|m| m.session_key == "sess-a").count(), 4);
+        assert_eq!(flat.iter().filter(|m| m.session_key.is_empty()).count(), 1);
+
+        // 未识别计数按聚合器；新写入的行永不写 NULL
+        assert_eq!(ungrouped_message_count(&conn, None).unwrap(), 1);
+        assert_eq!(ungrouped_message_count(&conn, Some(a1.id)).unwrap(), 1);
+        assert_eq!(ungrouped_message_count(&conn, Some(a2.id)).unwrap(), 0);
+        assert_eq!(session_pending_count(&conn).unwrap(), 0);
+        assert!(!has_pending_session_rows(&conn, 0).unwrap());
+    }
+
+    #[test]
+    fn list_sessions_order_search_and_clear() {
+        let conn = mem();
+        let a1 =
+            create_aggregator(&conn, "g1", 8300, "cpm-x", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let a2 =
+            create_aggregator(&conn, "g2", 8301, "cpm-y", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let store = BodyStore::new();
+        let ins = |conn: &Connection, agg_id: i64, key: &str, title: &str| {
+            let mut m = new_msg(
+                agg_id,
+                &sess_body(
+                    key,
+                    &format!(r#"{{"role":"user","content":"{title}"}}"#),
+                    Some(key),
+                ),
+                "r",
+            );
+            m.session_key = key.into();
+            m.session_title = Some(title.into());
+            insert_message(conn, &m, &store).unwrap().0
+        };
+        let x = ins(&conn, a1.id, "ab-1", "修复登录问题");
+        let z = ins(&conn, a2.id, "zz-9", "fix login bug");
+        let y = ins(&conn, a1.id, "cd-2", "优化构建速度");
+
+        fn keys(items: &[SessionSummary]) -> Vec<&str> {
+            items.iter().map(|s| s.session_key.as_str()).collect()
+        }
+        // 最近有请求的在前
+        let (total, items) = list_sessions(&conn, None, None, 10, 0).unwrap();
+        assert_eq!((total, keys(&items)), (3, vec!["cd-2", "zz-9", "ab-1"]));
+        assert_eq!(items[0].last_id, y);
+        // 分页
+        let (total, items) = list_sessions(&conn, None, None, 2, 0).unwrap();
+        assert_eq!((total, keys(&items)), (3, vec!["cd-2", "zz-9"]));
+        let (_, items) = list_sessions(&conn, None, None, 2, 2).unwrap();
+        assert_eq!(keys(&items), vec!["ab-1"]);
+        // 按聚合器
+        let (total, items) = list_sessions(&conn, Some(a1.id), None, 10, 0).unwrap();
+        assert_eq!((total, keys(&items)), (2, vec!["cd-2", "ab-1"]));
+        // 搜索：标题包含 / 键前缀；空白搜索等于不搜
+        let (total, items) = list_sessions(&conn, None, Some("登录"), 10, 0).unwrap();
+        assert_eq!((total, keys(&items)), (1, vec!["ab-1"]));
+        let (total, items) = list_sessions(&conn, None, Some("login"), 10, 0).unwrap();
+        assert_eq!((total, keys(&items)), (1, vec!["zz-9"]));
+        let (total, _) = list_sessions(&conn, None, Some("ab"), 10, 0).unwrap();
+        assert_eq!(total, 1, "键前缀");
+        let (total, _) = list_sessions(&conn, None, Some("b-1"), 10, 0).unwrap();
+        assert_eq!(total, 0, "键只按前缀匹配");
+        let (total, _) = list_sessions(&conn, None, Some("   "), 10, 0).unwrap();
+        assert_eq!(total, 3);
+        let (total, _) = list_sessions(&conn, Some(a2.id), Some("登录"), 10, 0).unwrap();
+        assert_eq!(total, 0);
+        assert!(get_session(&conn, a1.id, "nope").unwrap().is_none());
+
+        // 清空：同范围会话行一并删除
+        assert_eq!(clear_messages(&conn, Some(a1.id), &store).unwrap(), 2);
+        let (total, items) = list_sessions(&conn, None, None, 10, 0).unwrap();
+        assert_eq!((total, keys(&items)), (1, vec!["zz-9"]));
+        assert_eq!(list_session_messages(&conn, a1.id, "ab-1", 10, 0).unwrap().0, 0);
+        assert_eq!(clear_messages(&conn, None, &store).unwrap(), 1);
+        assert_eq!(list_sessions(&conn, None, None, 10, 0).unwrap().0, 0);
+        assert_eq!(ungrouped_message_count(&conn, None).unwrap(), 0);
+        let _ = (x, z);
+    }
+
+    #[test]
+    fn session_batch_attributes_all_storage_shapes() {
+        let conn = mem();
+        let a1 =
+            create_aggregator(&conn, "g1", 8300, "cpm-x", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let store = BodyStore::new();
+        // 旧库明文行（从未压缩）：两行同会话 + 一行无标识
+        let p: Vec<i64> = ["第一问 p", "第二问 p"]
+            .iter()
+            .map(|t| {
+                insert_legacy(
+                    &conn,
+                    a1.id,
+                    &main_body(
+                        "p-sys",
+                        &format!(r#"{{"role":"user","content":"{t}"}}"#),
+                        Some("p-1"),
+                    ),
+                    "r",
+                )
+            })
+            .collect();
+        let nokey = insert_legacy(&conn, a1.id, &sess_body("p-sys", FIRST_TURN, None), "r");
+        // 已压缩的行：整条 + 增量 + 无键的增量（count_tokens），模拟回填前的旧库——
+        // 键全部置 NULL、会话表为空
+        let sys = filler(32 * 1024, 3);
+        let mut d = Vec::new();
+        for (turn, sess) in [
+            (FIRST_TURN, Some("d-1")),
+            (SECOND_TURN, Some("d-1")),
+            (THIRD_TURN, None),
+            (THIRD_TURN, Some("d-1")),
+        ] {
+            let mut m = new_msg(a1.id, &main_body(&sys, turn, sess), "r");
+            // 在线路径的键由 handler 从请求体提取后传入；无 metadata 的行不传、靠继承
+            m.session_key = sess.unwrap_or_default().into();
+            let id = insert_message(&conn, &m, &store).unwrap().0;
+            d.push(id);
+        }
+        assert!(d[1..].iter().all(|id| req_ref(&conn, *id).0.is_some()), "第二轮起为增量行");
+        assert_eq!(session_row(&conn, d[2]), "d-1", "在线归属：count_tokens 行继承来源行的键");
+        conn.execute("UPDATE messages SET session_key=NULL", []).unwrap();
+        conn.execute("DELETE FROM sessions", []).unwrap();
+        assert_eq!(session_pending_count(&conn).unwrap(), 7);
+        assert!(has_pending_session_rows(&conn, 0).unwrap());
+
+        // 字节预算小于一行：至少处理一行，游标推进
+        let step = session_batch(&conn, 0, 1000, 16).unwrap();
+        assert_eq!((step.rows, step.cursor), (1, p[0]));
+        assert!(!step.finished);
+        // 按行数分批
+        let step = session_batch(&conn, step.cursor, 3, 1 << 30).unwrap();
+        assert_eq!((step.rows, step.cursor), (3, d[0]));
+        assert!(!step.finished);
+        assert_eq!(session_pending_count(&conn).unwrap(), 3);
+        // 已处理的行带键、计数已累加（中途取消也能看到部分结果）
+        assert_eq!(session_row(&conn, p[1]), "p-1");
+        assert_eq!(get_session(&conn, a1.id, "p-1").unwrap().unwrap().requests, 2);
+        // 余下的到结束：d[2] 的来源行 d[1] 与它同批（库中仍是 NULL），继承走批内结果
+        let step = session_batch(&conn, step.cursor, 1000, 1 << 30).unwrap();
+        assert_eq!(step.rows, 3);
+        assert!(step.finished);
+        assert_eq!(session_pending_count(&conn).unwrap(), 0);
+
+        assert_eq!(session_row(&conn, nokey), "", "无标识 → 空串（已处理）");
+        for id in &d {
+            assert_eq!(session_row(&conn, *id), "d-1", "count_tokens 行继承来源行的键");
+        }
+        let (total, _) = list_sessions(&conn, None, None, 10, 0).unwrap();
+        assert_eq!(total, 2);
+        let s = get_session(&conn, a1.id, "d-1").unwrap().unwrap();
+        assert_eq!(s.requests, 4);
+        assert_eq!(s.total_tokens, 8);
+        assert_eq!((s.first_id, s.last_id), (d[0], d[3]));
+        // 标题来自首轮的整条行
+        assert_eq!(s.title, "帮我修复登录 bug");
+        let s = get_session(&conn, a1.id, "p-1").unwrap().unwrap();
+        assert_eq!((s.requests, s.title.as_str()), (2, "第一问 p"));
+        assert_eq!(ungrouped_message_count(&conn, None).unwrap(), 1);
+
+        // 幂等：没有待处理行时零进展即完成，计数不被重复累加
+        let step = session_batch(&conn, 0, 1000, 1 << 30).unwrap();
+        assert_eq!((step.rows, step.finished), (0, true));
+        assert_eq!(get_session(&conn, a1.id, "d-1").unwrap().unwrap().requests, 4);
+    }
+
+    #[test]
+    fn session_batch_titles_from_delta_first_turn() {
+        // 首轮请求本身就是增量行（与别的会话共享长系统提示词）：标题须还原完整请求体判定
+        let conn = mem();
+        let a1 =
+            create_aggregator(&conn, "g1", 8300, "cpm-x", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let store = BodyStore::new();
+        let sys = filler(32 * 1024, 5);
+        // 另一会话的行先落库（成为前缀来源）
+        let mut other = new_msg(a1.id, &sess_body(&sys, SECOND_TURN, Some("other")), "r");
+        other.session_key = "other".into();
+        insert_message(&conn, &other, &store).unwrap();
+        // 新会话首轮：同 system，messages 不同 → 增量行，后缀里没有 tools / messages 头
+        let mut first = new_msg(a1.id, &main_body(&sys, FIRST_TURN, Some("late")), "r");
+        first.session_key = "late".into();
+        let id = insert_message(&conn, &first, &store).unwrap().0;
+        assert!(req_ref(&conn, id).0.is_some());
+        conn.execute("UPDATE messages SET session_key=NULL", []).unwrap();
+        conn.execute("DELETE FROM sessions", []).unwrap();
+
+        let step = session_batch(&conn, 0, 1000, 1 << 30).unwrap();
+        assert!(step.finished);
+        assert_eq!(get_session(&conn, a1.id, "late").unwrap().unwrap().title, "帮我修复登录 bug");
+        // 来源行（另一个会话）自身整条：标题直接得到
+        assert_eq!(get_session(&conn, a1.id, "other").unwrap().unwrap().title, "");
+    }
+
+    #[test]
+    fn get_session_transcript_selection() {
+        let conn = mem();
+        let a1 =
+            create_aggregator(&conn, "g1", 8300, "cpm-x", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let store = BodyStore::new();
+        let sys = filler(1024, 7);
+        let ins = |path: &str, req: &str, resp: &str, status: i64| {
+            let mut m = new_msg(a1.id, req, resp);
+            m.path = path.into();
+            m.status = status;
+            m.session_key = "t-1".into();
+            insert_message(&conn, &m, &store).unwrap().0
+        };
+        let json_resp = r#"{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"你好"}]}"#;
+        // 首轮主循环（有 tools）→ 旁路请求（无 tools、全 user）→ count_tokens → 主循环第二轮（SSE）
+        let _main1 = ins("/v1/messages", &main_body(&sys, FIRST_TURN, Some("t-1")), json_resp, 200);
+        let _side = ins("/v1/messages", &sess_body(&sys, FIRST_TURN, Some("t-1")), "{}", 200);
+        let _ct = ins("/v1/messages/count_tokens", &main_body(&sys, SECOND_TURN, Some("t-1")), "{\"input_tokens\":1}", 200);
+        let main2 = ins(
+            "/v1/messages",
+            &main_body(&sys, SECOND_TURN, Some("t-1")),
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+            200,
+        );
+        let t = get_session_transcript(&conn, a1.id, "t-1").unwrap().unwrap();
+        assert_eq!(t.message_id, main2, "最新一条主循环请求；count_tokens 与旁路请求被排除");
+        assert!(t.note.is_none(), "{:?}", t.note);
+        assert_eq!(t.model, "glm-4.7");
+        assert_eq!(t.request_body, main_body(&sys, SECOND_TURN, Some("t-1")));
+        assert!(t.response_body.starts_with("event: message_start"));
+
+        // 更新的主循环请求被截断（JSON 不完整）：跳过并说明
+        let mut cut = main_body(&sys, THIRD_TURN, Some("t-1"));
+        cut.truncate(cut.len() / 2);
+        let _trunc = ins("/v1/messages", &cut, "{}", 200);
+        // 失败状态的主循环请求不在候选里
+        let _failed = ins("/v1/messages", &main_body(&sys, THIRD_TURN, Some("t-1")), "{}", 500);
+        let t = get_session_transcript(&conn, a1.id, "t-1").unwrap().unwrap();
+        assert_eq!(t.message_id, main2);
+        let note = t.note.unwrap();
+        assert!(note.contains("1 条") && note.contains(&format!("#{main2}")), "{note}");
+
+        // 只有旁路请求的会话（无工具、全 user）：退到最新一条带对话历史的请求
+        let mut side_only = new_msg(a1.id, &sess_body(&sys, FIRST_TURN, Some("side-only")), "{}");
+        side_only.session_key = "side-only".into();
+        let side = insert_message(&conn, &side_only, &store).unwrap().0;
+        let t = get_session_transcript(&conn, a1.id, "side-only").unwrap().unwrap();
+        assert_eq!(t.message_id, side);
+        assert!(t.note.unwrap().contains("没有可解析的主循环请求"));
+        // 只有 count_tokens / 不存在的会话 → None
+        let mut only_ct = new_msg(a1.id, &main_body(&sys, SECOND_TURN, Some("ct-only")), "{}");
+        only_ct.session_key = "ct-only".into();
+        only_ct.path = "/v1/messages/count_tokens".into();
+        insert_message(&conn, &only_ct, &store).unwrap();
+        assert!(get_session_transcript(&conn, a1.id, "ct-only").unwrap().is_none());
+        assert!(get_session_transcript(&conn, a1.id, "nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn session_queries_hit_indexes() {
+        let conn = mem();
+        let agg =
+            create_aggregator(&conn, "g1", 8300, "cpm-x", 100, STRATEGY_THRESHOLD_ROTATION)
+                .unwrap();
+        let store = BodyStore::new();
+        // 空表时 planner 可能选全表扫描，先插入少量行
+        for i in 0..5 {
+            let mut m = new_msg(agg.id, &format!("req {i}"), "resp");
+            m.session_key = if i % 2 == 0 { "s-1".into() } else { String::new() };
+            insert_message(&conn, &m, &store).unwrap();
+        }
+        let list = SESSION_MSG_LIST_SQL.replace("{COLS}", MSG_SUMMARY_COLS);
+        for sql in [
+            SESSION_MSG_COUNT_SQL.to_string(),
+            list,
+            UNGROUPED_COUNT_SQL.0.to_string(),
+            UNGROUPED_COUNT_SQL.1.to_string(),
+        ] {
+            let dummies: Vec<Value> = vec![Value::Integer(1); sql.matches('?').count()];
+            let plans: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(dummies), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plans.iter().any(|p| p.contains("idx_messages_session")),
+                "会话查询应走会话索引: {sql} -> {plans:?}"
+            );
+        }
     }
 }

@@ -233,3 +233,98 @@ fn real_copy_compress_is_lossless_and_shrinks() {
         disk_before
     );
 }
+
+/// 真实副本上的会话回填：迁移计时 → 回填（与应用相同的任务路径）→ 计数一致性 →
+/// 大会话的清单/回放取数计时。副本可以是已压缩过的（cpm-tail5k.db 等）。
+///
+/// CPM_REAL_DB_COPY=D:\cpm-work\cpm-tail5k.db cargo test --manifest-path src-tauri/Cargo.toml \
+///     --test real_db real_copy_session_backfill -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_copy_session_backfill() {
+    let path = target();
+
+    let t = Instant::now();
+    let conn = Arc::new(Mutex::new(
+        db::init_db(path.to_string_lossy().as_ref()).unwrap(),
+    ));
+    let (total, pending): (i64, i64) = {
+        let c = conn.lock().unwrap();
+        eprintln!("[real_db] init_db 耗时 {:.1}s", t.elapsed().as_secs_f64());
+        let total = db::list_messages(&c, None, 1, 0).unwrap().0;
+        (total, db::session_pending_count(&c).unwrap())
+    };
+    eprintln!("[real_db] {total} 行，待回填 {pending}");
+    let m = Arc::new(maintenance::Maintenance::new());
+    m.start_session_backfill(Arc::clone(&conn), Arc::new(|| false))
+        .unwrap();
+    let r = wait_finished(&m);
+    assert_eq!(r.outcome, Outcome::Completed, "{}", r.message);
+    eprintln!(
+        "[real_db] 回填耗时 {}：{}",
+        fmt_secs(r.elapsed_ms),
+        r.message
+    );
+    let t = Instant::now();
+    let items = {
+        let c = conn.lock().unwrap();
+        assert_eq!(db::session_pending_count(&c).unwrap(), 0);
+        let ungrouped = db::ungrouped_message_count(&c, None).unwrap();
+        let (n, items) = db::list_sessions(&c, None, None, 500, 0).unwrap();
+        let counted: i64 = c
+            .query_row("SELECT COALESCE(SUM(requests),0) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            counted + ungrouped,
+            total,
+            "sessions.requests 之和 + 未识别行数 应等于消息总数"
+        );
+        let titled: i64 = c
+            .query_row("SELECT COUNT(*) FROM sessions WHERE title<>''", [], |r| r.get(0))
+            .unwrap();
+        eprintln!(
+            "[real_db] 会话 {n} 个（有标题 {titled}），未识别 {ungrouped} 行；list_sessions 耗时 {:.1}ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        items
+    };
+    // 按请求数排序看前几个；最大会话的清单与回放取数计时
+    let mut top: Vec<_> = items.iter().collect();
+    top.sort_by_key(|s| -s.requests);
+    for s in top.iter().take(5) {
+        eprintln!(
+            "[real_db] {:>5} 请求  {:>10} tok  {}  [{}] {}",
+            s.requests,
+            s.total_tokens,
+            s.session_key.get(..8.min(s.session_key.len())).unwrap_or(""),
+            s.models.join(","),
+            s.title
+        );
+    }
+    let big = top[0];
+    let t = Instant::now();
+    {
+        let c = conn.lock().unwrap();
+        let (n, _) = db::list_session_messages(&c, big.aggregator_id, &big.session_key, 20, 0)
+            .unwrap();
+        assert_eq!(n, big.requests);
+        eprintln!(
+            "[real_db] 最大会话清单（{n} 行，取 20）耗时 {:.1}ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        let t = Instant::now();
+        let tr = db::get_session_transcript(&c, big.aggregator_id, &big.session_key)
+            .unwrap()
+            .expect("最大会话应有回放源");
+        eprintln!(
+            "[real_db] 回放取数 #{id} 耗时 {:.1}ms：请求体 {} 字节，响应体 {} 字节，note={note:?}",
+            t.elapsed().as_secs_f64() * 1000.0,
+            tr.request_body.len(),
+            tr.response_body.len(),
+            id = tr.message_id,
+            note = tr.note
+        );
+        let parsed = coding_plan_manager_lib::session::is_main_conversation(&tr.request_body);
+        assert!(parsed, "选中的请求体应是可解析的主循环请求");
+    }
+}

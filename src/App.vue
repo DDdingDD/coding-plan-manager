@@ -13,7 +13,7 @@
     <a-layout-content style="padding: 16px; overflow: auto">
       <PlansPage v-if="current[0] === 'plans'" />
       <AggregatorsPage v-else-if="current[0] === 'aggregators'" />
-      <MessagesPage v-else-if="current[0] === 'messages'" />
+      <MessagesPage v-else-if="current[0] === 'messages'" @navigate="(p) => (current = [p])" />
       <ConfigPage
         v-else-if="current[0] === 'config'"
         :hide-on-close="hideOnClose"

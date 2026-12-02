@@ -1,7 +1,7 @@
-//! 库维护任务：历史消息回填压缩、库文件整理（VACUUM）。
+//! 库维护任务：历史消息回填压缩、历史消息回填会话归属、库文件整理（VACUUM）。
 //!
 //! 同一时刻只运行一个任务，在命名线程 `cpm-maintenance` 上执行。与命令层/代理共用
-//! 同一个数据库连接，但每批单独取锁、做完即放（回填）；整理文件则是 SQLite 自身的
+//! 同一个数据库连接，但每批单独取锁、做完即放（两种回填）；整理文件则是 SQLite 自身的
 //! 原子操作，全程独占连接，因此要求此时没有聚合器在转发。
 //!
 //! 任务状态记在本模块的 Mutex 里：进度查询与取消都不需要数据库锁——整理期间界面
@@ -30,6 +30,9 @@ const BUSY_SLEEP: Duration = Duration::from_millis(50);
 /// 无聚合器运行时只按字节封顶，连批处理不休眠
 const IDLE_MAX_ROWS: usize = 4_096;
 const IDLE_MAX_BYTES: usize = 16 << 20;
+/// 回填会话归属的批量上限：每行只解自身一层请求体做定位提取 + 一次行回写
+/// （约 100~200µs），批量可以比压缩大得多；字节上限沿用压缩的
+const SESSION_BUSY_MAX_ROWS: usize = 256;
 /// 整理文件的进度回调间隔（VM 指令数）：仅为及时读到取消标志
 const VACUUM_CHECK_EVERY: i32 = 50_000;
 
@@ -37,6 +40,7 @@ const VACUUM_CHECK_EVERY: i32 = 50_000;
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
     Compress,
+    SessionBackfill,
     Vacuum,
 }
 
@@ -44,6 +48,7 @@ impl JobKind {
     pub fn name(self) -> &'static str {
         match self {
             JobKind::Compress => "压缩历史数据",
+            JobKind::SessionBackfill => "回填会话归属",
             JobKind::Vacuum => "整理文件",
         }
     }
@@ -58,7 +63,7 @@ pub struct JobView {
     pub fraction: f64,
     /// 当前阶段的中文说明
     pub stage: String,
-    /// 已处理的行数 / 压缩前后字节数（整理文件恒为 0）
+    /// 已处理的行数（压缩/回填会话归属）/ 压缩前后字节数（整理文件恒为 0）
     pub rows_done: usize,
     pub bytes_in: usize,
     pub bytes_out: usize,
@@ -176,6 +181,19 @@ impl Maintenance {
         self.try_start(JobKind::Compress)?;
         self.spawn(JobKind::Compress, move |this| {
             run_compress(&db, &*proxy_busy, level, this)
+        })
+    }
+
+    /// 启动「回填会话归属」：给旧库里 session_key 仍为 NULL 的消息行归属会话并累加
+    /// 会话计数（只读请求体尾部提取标识、不改消息内容）。批量与节流规则同压缩
+    pub fn start_session_backfill(
+        self: &Arc<Self>,
+        db: Arc<Mutex<Connection>>,
+        proxy_busy: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), String> {
+        self.try_start(JobKind::SessionBackfill)?;
+        self.spawn(JobKind::SessionBackfill, move |this| {
+            run_session_backfill(&db, &*proxy_busy, this)
         })
     }
 
@@ -358,6 +376,84 @@ fn run_compress(
 
 fn cancel_message(rows_done: usize) -> String {
     format!("已取消：本次已压缩 {rows_done} 条，其余仍为明文，可再次压缩继续")
+}
+
+/// 回填会话归属循环：仿 run_compress，按 id 升序逐批调用 db::session_batch，每批单独
+/// 取锁。取消在批间生效；已归属的行离开部分索引，不会被二次处理，可续跑。
+/// 在线落库的行从不写 NULL，任务期间不会冒出新的待处理行
+fn run_session_backfill(
+    db: &Mutex<Connection>,
+    proxy_busy: &dyn Fn() -> bool,
+    m: &Maintenance,
+) -> JobResult {
+    let started = Instant::now();
+    let cancel = &*m.cancel;
+    let kind = JobKind::SessionBackfill;
+    let total = {
+        let conn = lock(db);
+        match db::session_pending_count(&conn) {
+            Ok(t) => t,
+            Err(e) => {
+                return JobResult::new(kind, Outcome::Failed, format!("无法读取待回填的消息数：{e}"), started)
+            }
+        }
+    };
+    if total == 0 {
+        return JobResult::new(kind, Outcome::Completed, "没有需要回填会话归属的消息".into(), started);
+    }
+    let mut cursor = 0;
+    let mut rows_done = 0_usize;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let msg = format!("已取消：本次已归属 {rows_done} 条，其余可再次回填继续");
+            return JobResult::new(kind, Outcome::Cancelled, msg, started);
+        }
+        let busy = proxy_busy();
+        let (max_rows, max_bytes) = if busy {
+            (SESSION_BUSY_MAX_ROWS, BUSY_MAX_BYTES)
+        } else {
+            (IDLE_MAX_ROWS, IDLE_MAX_BYTES)
+        };
+        let stepped = {
+            let conn = lock(db);
+            db::session_batch(&conn, cursor, max_rows, max_bytes)
+                .and_then(|s| db::session_pending_count(&conn).map(|r| (s, r)))
+        };
+        let (step, remaining) = match stepped {
+            Ok(x) => x,
+            Err(e) => {
+                let msg = format!(
+                    "回填中断（数据库错误：{e}）。已归属的行保持有效，再次回填会从剩余行继续"
+                );
+                return JobResult::new(kind, Outcome::Failed, msg, started);
+            }
+        };
+        cursor = step.cursor;
+        rows_done += step.rows;
+        let done = (total - remaining).max(0);
+        m.report(|v| {
+            v.rows_done = rows_done;
+            v.fraction = (1.0 - remaining as f64 / total as f64).clamp(0.0, 1.0);
+            v.stage = format!("已归属 {done} / {total} 条");
+        });
+        if step.finished {
+            break;
+        }
+        if step.rows == 0 {
+            // 游标之后仍有待回填行却一行未处理：正常不会发生，防死循环
+            let msg = "回填未取得进展，已停止（已归属的行保持有效）".to_string();
+            return JobResult::new(kind, Outcome::Failed, msg, started);
+        }
+        if busy {
+            thread::sleep(BUSY_SLEEP);
+        }
+    }
+    JobResult::new(
+        kind,
+        Outcome::Completed,
+        format!("已为 {rows_done} 条消息归属会话"),
+        started,
+    )
 }
 
 /// 整理文件：VACUUM 全程独占连接。取消标志在开始前与执行途中（进度回调）都会被读取；
@@ -693,6 +789,11 @@ mod tests {
             m.start_vacuum(Arc::clone(&db.conn())).unwrap_err(),
             "已有维护任务正在进行"
         );
+        assert_eq!(
+            m.start_session_backfill(Arc::clone(&db.conn()), Arc::new(|| false))
+                .unwrap_err(),
+            "已有维护任务正在进行"
+        );
         assert!(m.request_cancel());
         drop(guard);
         assert_eq!(wait_finished(&m).outcome, Outcome::Cancelled);
@@ -701,6 +802,139 @@ mod tests {
         m.start_vacuum(Arc::clone(&db.conn())).unwrap();
         assert_eq!(wait_finished(&m).outcome, Outcome::Completed);
         assert!(m.snapshot().is_none());
+    }
+
+    /// 带会话标识的明文主循环请求体（sess 为 None 则没有 metadata）
+    fn session_body(sess: Option<&str>, turn: usize) -> String {
+        let metadata = match sess {
+            Some(s) => format!(r#","metadata":{{"user_id":"{{\"session_id\":\"{s}\"}}"}}"#),
+            None => String::new(),
+        };
+        format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"第 {turn} 轮"}}],"tools":[{{"name":"Bash"}}]{metadata}}}"#
+        )
+    }
+
+    fn pending_rows(db: &TempDb) -> i64 {
+        db::session_pending_count(&lock(&db.conn())).unwrap()
+    }
+
+    #[test]
+    fn session_backfill_job_progress_and_done() {
+        let db = TempDb::new("session-progress");
+        // 3 个会话各 10 条 + 5 条无标识
+        {
+            let conn = lock(&db.conn());
+            for i in 0..30 {
+                insert_legacy(&conn, &session_body(Some(&format!("sess-{}", i % 3)), i));
+            }
+            for i in 0..5 {
+                insert_legacy(&conn, &session_body(None, i));
+            }
+        }
+        let m = Arc::new(Maintenance::new());
+        let checked = Arc::new(AtomicBool::new(false));
+        let busy = {
+            let m = Arc::clone(&m);
+            let checked = Arc::clone(&checked);
+            Arc::new(move || {
+                let v = m.snapshot().expect("运行中应有快照");
+                assert_eq!(v.kind, JobKind::SessionBackfill);
+                assert_eq!(v.kind.name(), "回填会话归属");
+                assert!(!m.is_vacuuming());
+                // 首次询问在第一批之前（阶段还是"正在启动"），之后带进度
+                if v.rows_done > 0 {
+                    assert!(v.stage.contains("已归属"), "{}", v.stage);
+                    assert!(v.fraction > 0.0 && v.fraction <= 1.0, "{}", v.fraction);
+                }
+                checked.store(true, Ordering::Relaxed);
+                false
+            })
+        };
+        m.start_session_backfill(Arc::clone(&db.conn()), busy)
+            .unwrap();
+
+        let r = wait_finished(&m);
+        assert_eq!(r.outcome, Outcome::Completed, "{}", r.message);
+        assert!(r.message.contains("已为 35 条消息归属会话"), "{}", r.message);
+        assert!(checked.load(Ordering::Relaxed), "任务线程应调用过 proxy_busy");
+        assert_eq!(pending_rows(&db), 0);
+        {
+            let conn = lock(&db.conn());
+            let (total, sessions) = db::list_sessions(&conn, None, None, 10, 0).unwrap();
+            assert_eq!(total, 3);
+            for s in &sessions {
+                assert_eq!(s.requests, 10, "{}", s.session_key);
+                // 标题取该会话第一条（id 最小）带工具请求的首条 user 文本：turn 0/1/2
+                let first = s.session_key.chars().last().unwrap().to_string();
+                assert_eq!(s.title, format!("第 {first} 轮"));
+                // insert_legacy 不写 model 列（默认 ''）：模型集保持为空
+                assert!(s.models.is_empty());
+            }
+            assert_eq!(db::ungrouped_message_count(&conn, None).unwrap(), 5);
+            // 消息行本身带上键
+            assert_eq!(
+                db::get_message(&conn, 1).unwrap().unwrap().session_key,
+                "sess-0"
+            );
+        }
+        // 再跑一次：无事可做
+        let m = Arc::new(Maintenance::new());
+        m.start_session_backfill(Arc::clone(&db.conn()), Arc::new(|| false))
+            .unwrap();
+        let r = wait_finished(&m);
+        assert_eq!(r.outcome, Outcome::Completed, "{}", r.message);
+        assert!(r.message.contains("没有需要回填"), "{}", r.message);
+        let conn = lock(&db.conn());
+        assert_eq!(db::list_sessions(&conn, None, None, 10, 0).unwrap().0, 3, "计数不被重复累加");
+    }
+
+    #[test]
+    fn session_backfill_job_cancel_resumes() {
+        let db = TempDb::new("session-cancel");
+        let total = 1_000;
+        {
+            let conn = lock(&db.conn());
+            for i in 0..total {
+                insert_legacy(&conn, &session_body(Some("sess-x"), i));
+            }
+        }
+        let m = Arc::new(Maintenance::new());
+        // 同压缩的取消测试：第 3 次询问时请求取消 → 恰有 3 批被处理
+        let calls = Arc::new(AtomicU64::new(0));
+        let busy = {
+            let m = Arc::clone(&m);
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                if calls.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
+                    m.request_cancel();
+                }
+                true
+            })
+        };
+        m.start_session_backfill(Arc::clone(&db.conn()), busy)
+            .unwrap();
+        let r = wait_finished(&m);
+        assert_eq!(r.outcome, Outcome::Cancelled, "{}", r.message);
+        let done = 3 * SESSION_BUSY_MAX_ROWS as i64;
+        assert_eq!(pending_rows(&db), total as i64 - done, "恰有 3 批被归属");
+        assert!(r.message.contains(&format!("已归属 {done} 条")), "{}", r.message);
+        {
+            let conn = lock(&db.conn());
+            let (_, sessions) = db::list_sessions(&conn, None, None, 10, 0).unwrap();
+            assert_eq!(sessions[0].requests, done);
+        }
+
+        // 再次回填：从剩余行继续直到全部完成，计数接着累加
+        let m = Arc::new(Maintenance::new());
+        m.start_session_backfill(Arc::clone(&db.conn()), Arc::new(|| false))
+            .unwrap();
+        let r = wait_finished(&m);
+        assert_eq!(r.outcome, Outcome::Completed, "{}", r.message);
+        assert_eq!(pending_rows(&db), 0);
+        let conn = lock(&db.conn());
+        let (_, sessions) = db::list_sessions(&conn, None, None, 10, 0).unwrap();
+        assert_eq!(sessions[0].requests, total as i64);
     }
 
     #[test]

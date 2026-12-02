@@ -1,4 +1,7 @@
-use crate::db::{self, MessageRow, MessageSummary, StatsBucket, TripStats, UsageStats};
+use crate::db::{
+    self, MessageRow, MessageSummary, SessionSummary, StatsBucket, TranscriptRow, TripStats,
+    UsageStats,
+};
 use crate::state::AppState;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -71,6 +74,95 @@ pub async fn clear_messages(
 ) -> Result<usize, String> {
     let bodies = state.bodies.clone();
     run_db(&state, move |c| db::clear_messages(c, aggregator_id, &bodies)).await
+}
+
+/// list_sessions 返回：会话列表 + 两个提示用的计数（只数索引项，不碰大表）
+#[derive(Serialize)]
+pub struct SessionPage {
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub items: Vec<SessionSummary>,
+    /// 当前筛选范围内已处理但请求体里没有会话标识的行数
+    pub ungrouped: i64,
+    /// 全库尚未回填会话归属的行数（>0 时提示去配置页执行回填）
+    pub pending_backfill: i64,
+}
+
+/// 按会话（同一任务的一组请求）分页列出，最近有请求的在前；search 匹配标题包含/键前缀
+#[tauri::command]
+pub async fn list_sessions(
+    state: tauri::State<'_, AppState>,
+    aggregator_id: Option<i64>,
+    search: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+) -> Result<SessionPage, String> {
+    let page = page.unwrap_or(1).max(1);
+    let page_size = page_size.unwrap_or(20).clamp(1, 200);
+    let offset = (page - 1) * page_size;
+    run_db(&state, move |c| {
+        let (total, items) =
+            db::list_sessions(c, aggregator_id, search.as_deref(), page_size, offset)?;
+        let ungrouped = db::ungrouped_message_count(c, aggregator_id)?;
+        let pending_backfill = db::session_pending_count(c)?;
+        Ok(SessionPage {
+            total,
+            page,
+            page_size,
+            items,
+            ungrouped,
+            pending_backfill,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_session(
+    state: tauri::State<'_, AppState>,
+    aggregator_id: i64,
+    session_key: String,
+) -> Result<SessionSummary, String> {
+    run_db(&state, move |c| db::get_session(c, aggregator_id, &session_key))
+        .await?
+        .ok_or_else(|| "会话不存在".into())
+}
+
+/// 某会话内的请求清单（按 id 倒序分页，不含请求/响应体）
+#[tauri::command]
+pub async fn list_session_messages(
+    state: tauri::State<'_, AppState>,
+    aggregator_id: i64,
+    session_key: String,
+    page: Option<i64>,
+    page_size: Option<i64>,
+) -> Result<MessagePage, String> {
+    let page = page.unwrap_or(1).max(1);
+    let page_size = page_size.unwrap_or(20).clamp(1, 200);
+    let offset = (page - 1) * page_size;
+    let (total, items) = run_db(&state, move |c| {
+        db::list_session_messages(c, aggregator_id, &session_key, page_size, offset)
+    })
+    .await?;
+    Ok(MessagePage {
+        total,
+        page,
+        page_size,
+        items,
+    })
+}
+
+/// 对话回放源：会话最近一条主循环请求的完整请求体与响应体
+#[tauri::command]
+pub async fn get_session_transcript(
+    state: tauri::State<'_, AppState>,
+    aggregator_id: i64,
+    session_key: String,
+) -> Result<TranscriptRow, String> {
+    run_db(&state, move |c| db::get_session_transcript(c, aggregator_id, &session_key))
+        .await?
+        .ok_or_else(|| "该会话没有可回放的请求（请求体均已截断或不含对话历史）".into())
 }
 
 #[tauri::command]

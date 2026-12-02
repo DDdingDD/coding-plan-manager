@@ -2,6 +2,7 @@ use crate::body;
 use crate::db::{self, MessageSummary, NewMessage};
 use crate::proxy::strategy;
 use crate::proxy::usage;
+use crate::session::{self, SessionInfo};
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -102,6 +103,7 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
             "",
             "鉴权失败：无效的 AUTH_TOKEN",
             String::new(),
+            SessionInfo::default(),
             &usage::Usage::default(),
             started,
         )
@@ -137,6 +139,17 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
             m
         }
     };
+    // 会话键在请求体末尾的 metadata 里（排在巨大的 messages 之后），落库副本被
+    // 2MB 截断后可能没有：同样用完整 body 再试一次。仍没有（count_tokens 等）
+    // 则落库时继承前缀来源行的键
+    let sess = {
+        let s = session::inspect(&req_body_stored);
+        if s.key.is_empty() && body_bytes.len() > MAX_STORED_BODY {
+            session::inspect(&String::from_utf8_lossy(&body_bytes))
+        } else {
+            s
+        }
+    };
     let pick = {
         let conn = lock_db(&shared);
         strategy::pick_plan(&conn, &agg_cfg, &req_model)
@@ -155,6 +168,7 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
                 &req_body_stored,
                 "没有可用的 Coding Plan（未绑定或已全部禁用）",
                 usage::extract_model(&req_body_stored, ""),
+                sess,
                 &usage::Usage::default(),
                 started,
             )
@@ -230,6 +244,7 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
                 &req_body_stored,
                 &msg,
                 usage::extract_model(&req_body_stored, ""),
+                sess,
                 &usage::Usage::default(),
                 started,
             )
@@ -274,6 +289,7 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
         let path2 = path.clone();
         let req_stored = req_body_stored.clone();
         tauri::async_runtime::spawn(async move {
+            // sess 随任务移动（主线程此后不再用它）
             let mut stream = upstream_resp.bytes_stream();
             // 累积原始字节（超过落库上限即截断），结束后一次性 lossy 解码：
             // 逐 chunk 解码会把跨分块的多字节字符撕裂成替换符
@@ -324,6 +340,7 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
                 &req_stored,
                 &collected,
                 model,
+                sess,
                 &u,
                 started,
             )
@@ -366,6 +383,7 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
                 &req_body_stored,
                 &err,
                 usage::extract_model(&req_body_stored, ""),
+                sess,
                 &usage::Usage::default(),
                 started,
             )
@@ -388,6 +406,7 @@ async fn handle(shared: Arc<ProxyShared>, req: Request) -> Response {
             &req_body_stored,
             &resp_stored,
             model,
+            sess,
             &u,
             started,
         )
@@ -461,7 +480,7 @@ fn error_response(status: StatusCode, err_type: &str, message: &str) -> Response
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-/// 写入消息记录 + 累加绑定用量 + 推送前端事件
+/// 写入消息记录 + 累加绑定用量 + 推送前端事件（会话归属与计数在 insert_message 内完成）
 #[allow(clippy::too_many_arguments)]
 async fn store_message(
     shared: &Arc<ProxyShared>,
@@ -474,6 +493,7 @@ async fn store_message(
     request_body: &str,
     response_body: &str,
     model: String,
+    sess: SessionInfo,
     u: &usage::Usage,
     started: Instant,
 ) {
@@ -507,11 +527,13 @@ async fn store_message(
             cache_creation_tokens: u.cache_creation_tokens,
             total_tokens: u.total_tokens,
             duration_ms,
+            session_key: sess.key,
+            session_title: sess.title,
         };
         // 不再 get_message 回读整行（会搬最多 4MB 的 body 列，且发生在持锁区间），
         // 直接由已持有字段拼出不含 body 的事件摘要
         match db::insert_message(&conn, &msg, &shared.bodies) {
-            Ok((id, created_at)) => {
+            Ok((id, created_at, session_key)) => {
                 let (aggregator_name, plan_name) = db::lookup_names(&conn, aggregator_id, plan_id);
                 Some(MessageSummary {
                     id,
@@ -530,6 +552,8 @@ async fn store_message(
                     created_at,
                     aggregator_name,
                     plan_name,
+                    // 生效的键（可能是继承自前缀来源行的）由 insert_message 决定
+                    session_key,
                 })
             }
             Err(_) => {

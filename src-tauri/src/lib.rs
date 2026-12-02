@@ -3,6 +3,7 @@ mod commands;
 pub mod db;
 pub mod maintenance;
 pub mod proxy;
+pub mod session;
 mod state;
 mod token;
 mod tray;
@@ -77,6 +78,10 @@ pub fn run() {
             commands::messages::list_messages,
             commands::messages::get_message,
             commands::messages::clear_messages,
+            commands::messages::list_sessions,
+            commands::messages::get_session,
+            commands::messages::list_session_messages,
+            commands::messages::get_session_transcript,
             commands::messages::global_stats,
             commands::messages::trip_stats,
             commands::messages::reset_trip,
@@ -86,6 +91,7 @@ pub fn run() {
             commands::messages::model_stats,
             commands::system::get_db_info,
             commands::maintenance::start_compress_messages,
+            commands::maintenance::start_session_backfill,
             commands::maintenance::start_vacuum,
             commands::maintenance::cancel_maintenance,
         ])

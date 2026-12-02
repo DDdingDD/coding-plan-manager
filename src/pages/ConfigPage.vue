@@ -80,7 +80,7 @@
       </a-spin>
     </a-card>
 
-    <a-card title="空间维护" size="small" style="margin-top: 16px">
+    <a-card title="数据维护" size="small" style="margin-top: 16px">
       <a-alert
         v-if="lastResult && !resultDismissed"
         :type="resultAlertType"
@@ -110,6 +110,23 @@
         </a-button>
       </a-flex>
 
+      <a-flex justify="space-between" align="center" :gap="16" class="maint-row">
+        <div>
+          <a-typography-text>回填会话归属</a-typography-text>
+          <a-typography-text type="secondary" class="setting-note">
+            {{ backfillHint }}
+          </a-typography-text>
+        </div>
+        <a-button
+          size="small"
+          :disabled="!canBackfill"
+          :loading="backfillBusy"
+          @click="confirmBackfill"
+        >
+          回填会话归属
+        </a-button>
+      </a-flex>
+
       <a-flex justify="space-between" align="center" :gap="16">
         <div>
           <a-typography-text>整理文件</a-typography-text>
@@ -124,7 +141,7 @@
 
       <div v-if="job" class="job-box">
         <a-progress
-          v-if="job.kind === 'compress'"
+          v-if="job.kind !== 'vacuum'"
           :percent="Math.round(job.fraction * 100)"
           size="small"
           :status="job.cancelling ? 'normal' : 'active'"
@@ -135,8 +152,11 @@
         </a-flex>
         <a-flex justify="space-between" align="center" class="job-meta">
           <a-typography-text type="secondary">
-            <template v-if="job.kind === 'compress'">
-              {{ job.stage }} · {{ formatBytes(job.bytes_in) }} → {{ formatBytes(job.bytes_out) }}
+            <template v-if="job.kind !== 'vacuum'">
+              {{ job.stage }}
+              <template v-if="job.kind === 'compress'">
+                · {{ formatBytes(job.bytes_in) }} → {{ formatBytes(job.bytes_out) }}
+              </template>
               ·
             </template>
             已用时 {{ jobDuration(job.elapsed_ms) }}
@@ -158,6 +178,7 @@ import {
   cancelMaintenance,
   getDbInfo,
   startCompressMessages,
+  startSessionBackfill,
   startVacuum,
 } from "../api";
 import type { DbInfo } from "../types";
@@ -248,7 +269,12 @@ function jobDuration(ms: number) {
 const resultTitle = computed(() => {
   const r = lastResult.value;
   if (!r) return "";
-  const kind = r.kind === "compress" ? "压缩历史数据" : "整理文件";
+  const kind =
+    r.kind === "compress"
+      ? "压缩历史数据"
+      : r.kind === "session_backfill"
+        ? "回填会话归属"
+        : "整理文件";
   const outcome =
     r.outcome === "completed" ? "完成" : r.outcome === "cancelled" ? "已取消" : "失败";
   return `${kind}${outcome}（用时 ${jobDuration(r.elapsed_ms)}）`;
@@ -272,6 +298,17 @@ const vacuumHint = computed(() => {
 });
 
 const canCompress = computed(() => !job.value && (legacyRows.value ?? 0) > 0);
+
+const sessionPendingRows = computed(() => dbInfo.value?.session_pending_rows ?? null);
+
+const backfillHint = computed(() => {
+  if (job.value) return job.value.kind === "session_backfill" ? "任务进行中" : "已有维护任务正在进行";
+  if (sessionPendingRows.value == null) return "暂时无法读取（数据库忙）";
+  if (sessionPendingRows.value === 0) return "全部消息已归属会话";
+  return `${formatNumber(sessionPendingRows.value)} 条历史消息尚未归属会话。只读取请求体尾部的会话标识、不改消息内容；后台进行，可取消、可续跑`;
+});
+
+const canBackfill = computed(() => !job.value && (sessionPendingRows.value ?? 0) > 0);
 const canVacuum = computed(
   () =>
     !job.value &&
@@ -280,6 +317,7 @@ const canVacuum = computed(
 );
 
 const compressBusy = ref(false);
+const backfillBusy = ref(false);
 const vacuumBusy = ref(false);
 
 function confirmCompress() {
@@ -306,6 +344,33 @@ async function runCompress() {
     message.error(String(e));
   } finally {
     compressBusy.value = false;
+  }
+}
+
+function confirmBackfill() {
+  // 每行只解自身那一层请求体、定位提取会话键，通常一两分钟内完事；有聚合器运行时
+  // 分小批让出数据库锁，会更慢
+  const minutes = Math.max(1, Math.ceil((sessionPendingRows.value ?? 0) / 100_000));
+  Modal.confirm({
+    title: "回填会话归属",
+    content: `将为 ${formatNumber(sessionPendingRows.value ?? 0)} 条历史消息按请求体里的会话标识（session_id）归属会话，消息页的「按会话」模式据此分组。只读取请求体、不改动消息内容；按当前数量预计 ${minutes} 分钟上下。可随时取消，再次回填会从剩余部分继续。`,
+    okText: "开始回填",
+    cancelText: "取消",
+    onOk: runBackfill,
+  });
+}
+
+async function runBackfill() {
+  if (backfillBusy.value) return;
+  backfillBusy.value = true;
+  resultDismissed.value = false;
+  try {
+    await startSessionBackfill();
+    await loadDbInfo();
+  } catch (e) {
+    message.error(String(e));
+  } finally {
+    backfillBusy.value = false;
   }
 }
 

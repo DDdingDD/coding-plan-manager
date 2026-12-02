@@ -16,6 +16,8 @@ export interface DbInfo {
   estimated_size: number | null;
   /** 仍为明文（未压缩）的消息行数 */
   legacy_rows: number | null;
+  /** 尚未回填会话归属（session_key 为 NULL）的消息行数 */
+  session_pending_rows: number | null;
   running_aggregators: number;
   /** 进行中的维护任务（同一时刻最多一个） */
   job: MaintenanceJob | null;
@@ -23,7 +25,7 @@ export interface DbInfo {
   last_result: MaintenanceResult | null;
 }
 
-export type MaintenanceKind = "compress" | "vacuum";
+export type MaintenanceKind = "compress" | "session_backfill" | "vacuum";
 
 export interface MaintenanceJob {
   kind: MaintenanceKind;
@@ -143,6 +145,8 @@ export interface MessageRow {
   created_at: string;
   aggregator_name: string | null;
   plan_name: string | null;
+  /** 所属会话键（Claude Code 的 session_id）；空串 = 请求体里没有会话标识 */
+  session_key: string;
 }
 
 /** 消息列表行（不含请求/响应体两个大字段；详情用 getMessage 拉取完整 MessageRow） */
@@ -163,6 +167,7 @@ export interface MessageSummary {
   created_at: string;
   aggregator_name: string | null;
   plan_name: string | null;
+  session_key: string;
 }
 
 export interface MessagePage {
@@ -170,6 +175,48 @@ export interface MessagePage {
   page: number;
   page_size: number;
   items: MessageSummary[];
+}
+
+/** 会话（同一任务的一组请求）的计数与标题，来自 sessions 小表 */
+export interface SessionSummary {
+  aggregator_id: number;
+  session_key: string;
+  /** 首轮用户输入前 80 字；没取到为空串 */
+  title: string;
+  models: string[];
+  first_at: string;
+  last_at: string;
+  first_id: number;
+  last_id: number;
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  total_tokens: number;
+  aggregator_name: string | null;
+}
+
+export interface SessionPage {
+  total: number;
+  page: number;
+  page_size: number;
+  items: SessionSummary[];
+  /** 当前筛选范围内没有会话标识的请求数 */
+  ungrouped: number;
+  /** 全库尚未回填会话归属的行数（>0 时提示去配置页执行回填） */
+  pending_backfill: number;
+}
+
+/** 对话回放源：会话最近一条主循环请求的完整请求体（messages 数组）与响应体 */
+export interface TranscriptRow {
+  message_id: number;
+  created_at: string;
+  model: string;
+  request_body: string;
+  response_body: string;
+  /** 选片说明（更新的请求被截断而跳过、或没有主循环请求只能退到对话历史时） */
+  note: string | null;
 }
 
 /** 端口冲突自动改配的明细（导入结果） */

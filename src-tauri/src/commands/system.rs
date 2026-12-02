@@ -23,6 +23,8 @@ pub struct DbInfo {
     pub estimated_size: Option<i64>,
     /// 仍为明文（未压缩）的消息行数
     pub legacy_rows: Option<i64>,
+    /// 尚未回填会话归属的消息行数
+    pub session_pending_rows: Option<i64>,
     // ---- 运行态（不依赖数据库锁）----
     pub running_aggregators: usize,
     /// 进行中的维护任务
@@ -75,6 +77,7 @@ fn collect_db_info(
         reclaimable_bytes: storage.as_ref().map(|s| s.reclaimable_bytes()),
         estimated_size: storage.as_ref().map(|s| s.file_bytes() - s.reclaimable_bytes()),
         legacy_rows: storage.as_ref().map(|s| s.legacy_rows),
+        session_pending_rows: storage.as_ref().map(|s| s.session_pending_rows),
         running_aggregators,
         job,
         last_result,
@@ -172,6 +175,7 @@ mod tests {
             page_count: 1000,
             freelist_count: 250,
             legacy_rows: 7,
+            session_pending_rows: 5,
         };
 
         // 拿不到数据库锁：页级字段为 null，文件大小与运行态照常
@@ -180,6 +184,7 @@ mod tests {
         assert!(info.reclaimable_bytes.is_none());
         assert!(info.estimated_size.is_none());
         assert!(info.legacy_rows.is_none());
+        assert!(info.session_pending_rows.is_none());
         assert_eq!((info.db_size, info.running_aggregators), (100, 2));
 
         let info = collect_db_info(&db_path, Some(stats), 0, None, None).unwrap();
@@ -188,6 +193,7 @@ mod tests {
         assert_eq!(info.reclaimable_bytes, Some(4096 * 250));
         assert_eq!(info.estimated_size, Some(4096 * 750));
         assert_eq!(info.legacy_rows, Some(7));
+        assert_eq!(info.session_pending_rows, Some(5));
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -605,6 +605,117 @@ async fn e2e_request_body_delta_roundtrip() {
     }
 }
 
+/// 在线会话归属：同一 session_id 的主循环请求归入同一会话并累加计数；没有 metadata 的
+/// count_tokens 请求（请求体是前一轮的前缀延续）继承来源行的键；对话回放选中最新主循环请求
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_session_attribution() {
+    let (upstream, _captured) = spawn_mock_upstream(MockMode::Json).await;
+    let conn: Conn = Arc::new(Mutex::new(db::init_db(":memory:").unwrap()));
+    let agg = {
+        let c = lock(&conn);
+        let p = db::create_plan(&c, "S", &upstream, "tokS", "", &[]).unwrap();
+        let agg = db::create_aggregator(
+            &c,
+            "g",
+            8314,
+            "cpm-sess",
+            1_000_000,
+            db::STRATEGY_THRESHOLD_ROTATION,
+        )
+        .unwrap();
+        db::set_aggregator_plans(&c, agg.id, &[p.id]).unwrap();
+        agg
+    };
+    let shared = Arc::new(ProxyShared {
+        aggregator_id: agg.id,
+        db: conn.clone(),
+        bodies: Arc::new(body::BodyStore::new()),
+        client: reqwest::Client::new(),
+        app: None,
+    });
+    let router = proxy::build_router(shared);
+
+    // model 在请求体头部、各轮相同，否则公共前缀从第一字节就断开
+    let sys = "系统提示词。".repeat(2000);
+    // 主循环请求体：metadata.user_id 是 JSON 字符串（Claude Code 形态）；sess 为空则不带 metadata
+    let main_req = |messages: &str, sess: &str| {
+        let meta = if sess.is_empty() {
+            String::new()
+        } else {
+            format!(r#","metadata":{{"user_id":"{{\"device_id\":\"d\",\"session_id\":\"{sess}\"}}"}}"#)
+        };
+        format!(
+            r#"{{"model":"claude-x","stream":false,"system":"{sys}","messages":[{messages}],"tools":[{{"name":"Bash"}}]{meta}}}"#
+        )
+    };
+    let first = main_req(r#"{"role":"user","content":"帮我修复登录 bug"}"#, "sess-e2e");
+    let second = main_req(
+        r#"{"role":"user","content":"帮我修复登录 bug"},{"role":"assistant","content":"好的"},{"role":"user","content":"继续"}"#,
+        "sess-e2e",
+    );
+    // count_tokens：与第二轮只差 metadata（没有会话键）
+    let count_tokens = main_req(
+        r#"{"role":"user","content":"帮我修复登录 bug"},{"role":"assistant","content":"好的"},{"role":"user","content":"继续"}"#,
+        "",
+    );
+    let other = main_req(r#"{"role":"user","content":"另一个任务"}"#, "sess-other");
+    let auth = ("authorization", "Bearer cpm-sess".to_string());
+    for (path, body) in [
+        ("/v1/messages", &first),
+        ("/v1/messages", &second),
+        ("/v1/messages/count_tokens", &count_tokens),
+        ("/v1/messages", &other),
+    ] {
+        let (status, resp) = send_raw(&router, "POST", path, &[auth.clone()], body).await;
+        assert_eq!(status, 200, "转发应成功: {resp}");
+    }
+    wait_for_messages(&conn, agg.id, 4).await;
+
+    let c = lock(&conn);
+    let (_, items) = db::list_messages(&c, Some(agg.id), 10, 0).unwrap();
+    let mut ids: Vec<i64> = items.iter().map(|m| m.id).collect();
+    ids.sort(); // 列表按 id 倒序，改为按发送顺序
+    assert_eq!(ids.len(), 4);
+    // 摘要与详情都带会话键；count_tokens 行继承自第二轮
+    let keys: Vec<String> = ids
+        .iter()
+        .map(|id| db::get_message(&c, *id).unwrap().unwrap().session_key)
+        .collect();
+    assert_eq!(keys, ["sess-e2e", "sess-e2e", "sess-e2e", "sess-other"]);
+    assert_eq!(
+        items.iter().filter(|m| m.session_key == "sess-e2e").count(),
+        3
+    );
+    let (ref_id, plen): (Option<i64>, Option<i64>) = c
+        .query_row(
+            "SELECT req_ref_id, req_prefix_len FROM messages WHERE id=?1",
+            rusqlite::params![ids[2]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ref_id, Some(ids[1]), "count_tokens 应为引用第二轮的增量行");
+    assert!(plen.unwrap() > 16 * 1024);
+
+    // 会话计数器：三请求同会话，标题取首轮
+    let (total, sessions) = db::list_sessions(&c, Some(agg.id), None, 10, 0).unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(sessions[0].session_key, "sess-other", "最近有请求的在前");
+    let s = db::get_session(&c, agg.id, "sess-e2e").unwrap().unwrap();
+    assert_eq!((s.requests, s.total_tokens), (3, 3 * 60));
+    assert_eq!(s.title, "帮我修复登录 bug");
+    assert_eq!((s.first_id, s.last_id), (ids[0], ids[2]));
+    let (n, msgs) = db::list_session_messages(&c, agg.id, "sess-e2e", 10, 0).unwrap();
+    assert_eq!((n, msgs.len()), (3, 3));
+    assert_eq!(msgs[0].id, ids[2], "会话内清单按 id 倒序");
+
+    // 对话回放：最新一条主循环请求（第二轮），count_tokens 被排除
+    let t = db::get_session_transcript(&c, agg.id, "sess-e2e").unwrap().unwrap();
+    assert_eq!(t.message_id, ids[1]);
+    assert!(t.note.is_none());
+    assert_eq!(t.request_body, second);
+    assert_eq!(t.response_body, r#"{"id":"m1","usage":{"input_tokens":50,"output_tokens":10}}"#);
+}
+
 /// x-api-key 鉴权：正确令牌放行，错误令牌 401（Claude Code 实际使用该头）
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_x_api_key_auth() {

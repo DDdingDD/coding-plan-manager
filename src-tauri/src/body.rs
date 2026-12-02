@@ -166,6 +166,9 @@ struct Entry {
     /// 该行完整请求体字节（落库表示）
     bytes: Arc<[u8]>,
     depth: u8,
+    /// 该行归属的会话键（无则为空串）：没有 metadata 的请求（count_tokens）
+    /// 落库时继承前缀来源行的键
+    session_key: Arc<str>,
 }
 
 #[derive(Default)]
@@ -273,8 +276,16 @@ impl BodyStore {
     }
 
     /// 落库成功后登记本行的完整请求体，供后续行选作前缀来源。
-    /// 不足 MIN_PREFIX 的体不可能成为合格来源，不入环
-    pub fn push(&self, aggregator_id: i64, id: i64, bytes: Arc<[u8]>, depth: u8) {
+    /// 不足 MIN_PREFIX 的体不可能成为合格来源，不入环。
+    /// session_key 为本行归属的会话键（无则空串），供后续无标识的行继承
+    pub fn push(
+        &self,
+        aggregator_id: i64,
+        id: i64,
+        bytes: Arc<[u8]>,
+        depth: u8,
+        session_key: &str,
+    ) {
         if bytes.len() < MIN_PREFIX {
             return;
         }
@@ -286,7 +297,12 @@ impl BodyStore {
         ring.last_used = clock;
         ring.bytes += bytes.len();
         inner.total_bytes += bytes.len();
-        ring.entries.push_back(Entry { id, bytes, depth });
+        ring.entries.push_back(Entry {
+            id,
+            bytes,
+            depth,
+            session_key: Arc::from(session_key),
+        });
 
         // 本环超限：弹最旧
         while ring.entries.len() > RING_ENTRIES || ring.bytes > RING_BYTES {
@@ -316,6 +332,19 @@ impl BodyStore {
                 None => break,
             }
         }
+    }
+
+    /// 环内某行登记的会话键（环最多 128 条，线性查找）：供没有 metadata 的请求
+    /// 继承其前缀来源行的会话。行不在环内 → None
+    pub fn session_key(&self, aggregator_id: i64, ref_id: i64) -> Option<Arc<str>> {
+        let inner = self.lock();
+        inner
+            .rings
+            .get(&aggregator_id)?
+            .entries
+            .iter()
+            .find(|e| e.id == ref_id)
+            .map(|e| Arc::clone(&e.session_key))
     }
 
     /// 某聚合器的消息被整体清空（或聚合器被删除）后丢弃其环，
@@ -465,7 +494,7 @@ mod tests {
         let store = BodyStore::new();
         let prefix = big(64 * 1024, 0);
         let a1 = joined(&prefix, "-a1-tail");
-        store.push(1, 101, Arc::from(a1.as_slice()), 0);
+        store.push(1, 101, Arc::from(a1.as_slice()), 0, "sess-a");
 
         let a2 = joined(&prefix, "-a2-tail");
         // 公共前缀止于两体开始分歧处（"-a" 之后），不会超过来源行长度
@@ -482,13 +511,18 @@ mod tests {
         // 不足 MIN_PREFIX 的体不选候选……
         assert!(store.plan_delta(1, &big(1024, 0)).is_none());
         // ……被 push 时也不入环
-        store.push(1, 102, Arc::from(big(1024, 0).as_slice()), 0);
+        store.push(1, 102, Arc::from(big(1024, 0).as_slice()), 0, "");
         assert_eq!(store.lock().rings[&1].entries.len(), 1);
 
         // 多个候选中取公共前缀最长的：较新但前缀更短的候选不入选
         let shorter = joined(&prefix[..48 * 1024], "-shorter");
-        store.push(1, 103, Arc::from(shorter.as_slice()), 0);
+        store.push(1, 103, Arc::from(shorter.as_slice()), 0, "");
         assert_eq!(store.plan_delta(1, &a2).unwrap().ref_id, 101);
+        // 环内登记的会话键可按行 id 取回（供无标识的请求继承）
+        assert_eq!(store.session_key(1, 101).as_deref(), Some("sess-a"));
+        assert_eq!(store.session_key(1, 103).as_deref(), Some(""));
+        assert!(store.session_key(1, 999).is_none());
+        assert!(store.session_key(2, 101).is_none());
 
         store.remove_aggregator(1);
         assert!(store.lock().rings.is_empty());
@@ -501,19 +535,19 @@ mod tests {
 
         // 公共前缀不足 16KB：不建增量
         let short = big(8 * 1024, 0);
-        store.push(1, 1, Arc::from(joined(&short, &"x".repeat(64 * 1024)).as_slice()), 0);
+        store.push(1, 1, Arc::from(joined(&short, &"x".repeat(64 * 1024)).as_slice()), 0, "");
         assert!(store.plan_delta(1, &joined(&short, &"y".repeat(64 * 1024))).is_none());
 
         // 公共前缀占比过低（20KB / 500KB）：不建增量
         let p = big(20 * 1024, 1);
-        store.push(2, 1, Arc::from(joined(&p, &"x".repeat(480 * 1024)).as_slice()), 0);
+        store.push(2, 1, Arc::from(joined(&p, &"x".repeat(480 * 1024)).as_slice()), 0, "");
         assert!(store
             .plan_delta(2, &joined(&p, &"y".repeat(480 * 1024)))
             .is_none());
 
         // 来源已在最大深度：不再接续
         let base = big(64 * 1024, 2);
-        store.push(3, 1, Arc::from(joined(&base, "-root").as_slice()), MAX_DEPTH);
+        store.push(3, 1, Arc::from(joined(&base, "-root").as_slice()), MAX_DEPTH, "");
         assert!(store.plan_delta(3, &joined(&base, "-next")).is_none());
 
         // 逐轮增长的会话：深度 = 来源深度 + 1，且永不超过 MAX_DEPTH
@@ -532,7 +566,7 @@ mod tests {
                 deltas += 1;
             }
             depths.insert(id, depth);
-            store.push(3, id, Arc::from(body.as_slice()), depth);
+            store.push(3, id, Arc::from(body.as_slice()), depth, "");
         }
         assert!(deltas > 250, "绝大部分行应存成增量，实际 {deltas}/300");
     }
@@ -547,7 +581,7 @@ mod tests {
             if i == 0 {
                 first = body.clone();
             }
-            store.push(1, i as i64, Arc::from(body.as_slice()), 0);
+            store.push(1, i as i64, Arc::from(body.as_slice()), 0, "");
         }
         // 环容 RING_ENTRIES，最旧的一条已被淘汰
         assert!(store.plan_delta(1, &first).is_none());
@@ -561,7 +595,7 @@ mod tests {
         }
 
         // 清空只影响指定聚合器
-        store.push(2, 500, Arc::from(big(32 * 1024, 5).as_slice()), 0);
+        store.push(2, 500, Arc::from(big(32 * 1024, 5).as_slice()), 0, "");
         store.remove_aggregator(1);
         assert!(store.plan_delta(1, &last).is_none());
         assert!(store.plan_delta(2, &big(32 * 1024, 5)).is_some());

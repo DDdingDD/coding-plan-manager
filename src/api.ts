@@ -8,7 +8,10 @@ import type {
   MessageRow,
   MessageSummary,
   PlanView,
+  SessionPage,
+  SessionSummary,
   StatsBucket,
+  TranscriptRow,
   TripStats,
   UsageStats,
 } from "./types";
@@ -151,11 +154,48 @@ export const getMessage = (id: number) => invoke<MessageRow>("get_message", { id
 export const clearMessages = (aggregatorId?: number | null) =>
   invoke<number>("clear_messages", { aggregatorId: aggregatorId ?? null });
 
+/** 按会话分组（最近有请求的在前）；search 匹配标题包含 / 键前缀 */
+export const listSessions = (p: {
+  aggregatorId?: number | null;
+  search?: string | null;
+  page?: number;
+  pageSize?: number;
+} = {}) =>
+  invoke<SessionPage>("list_sessions", {
+    aggregatorId: p.aggregatorId ?? null,
+    search: p.search ?? null,
+    page: p.page ?? 1,
+    pageSize: p.pageSize ?? 20,
+  });
+
+export const getSession = (aggregatorId: number, sessionKey: string) =>
+  invoke<SessionSummary>("get_session", { aggregatorId, sessionKey });
+
+export const listSessionMessages = (p: {
+  aggregatorId: number;
+  sessionKey: string;
+  page?: number;
+  pageSize?: number;
+}) =>
+  invoke<MessagePage>("list_session_messages", {
+    aggregatorId: p.aggregatorId,
+    sessionKey: p.sessionKey,
+    page: p.page ?? 1,
+    pageSize: p.pageSize ?? 20,
+  });
+
+/** 对话回放源（会话最近一条主循环请求的完整请求体 + 响应体） */
+export const getSessionTranscript = (aggregatorId: number, sessionKey: string) =>
+  invoke<TranscriptRow>("get_session_transcript", { aggregatorId, sessionKey });
+
 /** 数据库路径、文件大小、页级统计与维护任务状态（配置页轮询） */
 export const getDbInfo = () => invoke<DbInfo>("get_db_info");
 
 /** 启动历史消息压缩（后台、无损、可取消续跑；同一时刻只允许一个维护任务） */
 export const startCompressMessages = () => invoke<void>("start_compress_messages");
+
+/** 回填会话归属：给旧库消息归属会话（只读请求体尾部，不改消息内容；可取消续跑） */
+export const startSessionBackfill = () => invoke<void>("start_session_backfill");
 
 /** 整理数据库文件（VACUUM）：需先停止全部聚合器，期间数据库完全锁定 */
 export const startVacuum = () => invoke<void>("start_vacuum");
