@@ -102,6 +102,7 @@
         :row-key="(r: SessionSummary) => `${r.aggregator_id}:${r.session_key}`"
         v-model:expandedRowKeys="expandedKeys"
         size="middle"
+        :scroll="{ x: 1320 }"
         :pagination="{
           current: sessionPage.page,
           pageSize: sessionPage.page_size,
@@ -251,7 +252,7 @@ const expandedKeys = ref<string[]>([]);
 // 筛选了聚合器后「聚合器」列多余
 const sessionColumns = computed(() =>
   [
-    { title: "标题", key: "title", ellipsis: true },
+    { title: "主题", key: "title", width: 320, ellipsis: true },
     { title: "时间范围", key: "time", width: 230 },
     { title: "请求数", dataIndex: "requests", key: "requests", width: 90 },
     { title: "Token", key: "tokens", width: 220 },
