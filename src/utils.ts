@@ -96,8 +96,8 @@ export function formatTimeRange(first: string, last: string): string {
   const hm = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   const day = (d: Date) => `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
   return f.toDateString() === l.toDateString()
-    ? `${day} ${hm(f)} ~ ${hm(l)}`
-    : `${day} ${hm(f)} ~ ${day(l)} ${hm(l)}`;
+    ? `${day(f)} ${hm(f)} ~ ${hm(l)}`
+    : `${day(f)} ${hm(f)} ~ ${day(l)} ${hm(l)}`;
 }
 
 /** 会话首尾请求相隔的时长（天/小时/分） */
