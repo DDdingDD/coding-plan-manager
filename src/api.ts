@@ -221,6 +221,19 @@ export const dailyStats = (p: { aggregatorId?: number | null; days?: number } = 
     days: p.days ?? 30,
   });
 
+/** 按月统计（近 months 个月，含当月） */
+export const monthlyStats = (p: { aggregatorId?: number | null; months?: number } = {}) =>
+  invoke<StatsBucket[]>("monthly_stats", {
+    aggregatorId: p.aggregatorId ?? null,
+    months: p.months ?? 12,
+  });
+
+/** 按年统计（全部历史年份） */
+export const yearlyStats = (p: { aggregatorId?: number | null } = {}) =>
+  invoke<StatsBucket[]>("yearly_stats", {
+    aggregatorId: p.aggregatorId ?? null,
+  });
+
 /** 按小时统计（date 为 YYYY-MM-DD，缺省今天） */
 export const hourlyStats = (p: { aggregatorId?: number | null; date?: string } = {}) =>
   invoke<StatsBucket[]>("hourly_stats", {

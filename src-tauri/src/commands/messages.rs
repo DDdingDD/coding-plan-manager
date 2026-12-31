@@ -199,6 +199,26 @@ pub async fn daily_stats(
     run_db(&state, move |c| db::stats_daily(c, aggregator_id, days)).await
 }
 
+/// 按月统计（近 months 个月，缺省 12）
+#[tauri::command]
+pub async fn monthly_stats(
+    state: tauri::State<'_, AppState>,
+    aggregator_id: Option<i64>,
+    months: Option<i64>,
+) -> Result<Vec<StatsBucket>, String> {
+    let months = months.unwrap_or(12).clamp(1, 120);
+    run_db(&state, move |c| db::stats_monthly(c, aggregator_id, months)).await
+}
+
+/// 按年统计（全部历史年份）
+#[tauri::command]
+pub async fn yearly_stats(
+    state: tauri::State<'_, AppState>,
+    aggregator_id: Option<i64>,
+) -> Result<Vec<StatsBucket>, String> {
+    run_db(&state, move |c| db::stats_yearly(c, aggregator_id)).await
+}
+
 /// 按小时统计（date 为 "YYYY-MM-DD"，缺省今天）
 #[tauri::command]
 pub async fn hourly_stats(

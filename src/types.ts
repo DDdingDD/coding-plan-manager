@@ -58,7 +58,7 @@ export interface UsageStats {
   requests: number;
 }
 
-/** 分组统计的一个桶（key 为日期、小时或模型名） */
+/** 分组统计的一个桶（key 为日期、小时、月份、年份或模型名） */
 export interface StatsBucket {
   key: string;
   total_tokens: number;

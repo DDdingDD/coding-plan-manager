@@ -192,7 +192,7 @@ pub struct TripStats {
     pub stats: UsageStats,
 }
 
-/// 分组统计的一个桶（按天 / 按小时 / 按模型），key 为日期、小时或模型名
+/// 分组统计的一个桶（按天 / 按小时 / 按月 / 按年 / 按模型），key 为对应时间粒度或模型名
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsBucket {
     pub key: String,
@@ -963,7 +963,7 @@ fn row_to_bucket(row: &rusqlite::Row) -> Result<StatsBucket> {
     })
 }
 
-/// 通用分组统计：key_sql 为分组表达式（天/小时/模型），可选聚合器过滤。
+/// 通用分组统计：key_sql 为分组表达式（天/小时/月/年/模型），可选聚合器过滤。
 /// ordering 为 ORDER BY 表达式（小时/模型分组与 key 顺序不同）。
 /// 过滤值一律走参数绑定，占位符序号由调用方在 where_clause 中与 params 一一对应。
 fn bucket_query(
@@ -1003,6 +1003,47 @@ pub fn stats_daily(
         None => ("WHERE substr(created_at,1,10)>=?1", vec![&cutoff]),
     };
     bucket_query(conn, "substr(created_at,1,10)", where_clause, "k", &bind)
+}
+
+/// 最近 N 个月（含当月）的起始日期。先归一到月初，避免月末减月落到不存在的日期。
+fn monthly_cutoff(today: chrono::NaiveDate, months: i64) -> chrono::NaiveDate {
+    use chrono::Datelike;
+
+    let offset = (months.clamp(1, 120) - 1) as u32;
+    today
+        .with_day(1)
+        .and_then(|first| first.checked_sub_months(chrono::Months::new(offset)))
+        .expect("每月 1 日有效，月份偏移已限制在 0..119")
+}
+
+/// 按月统计：最近 months 个月（含当月），key 为 "YYYY-MM"
+pub fn stats_monthly(
+    conn: &Connection,
+    aggregator_id: Option<i64>,
+    months: i64,
+) -> Result<Vec<StatsBucket>> {
+    let cutoff = monthly_cutoff(chrono::Local::now().date_naive(), months);
+    let cutoff_day = cutoff.format("%Y-%m-%d").to_string();
+    let cutoff_time = format!("{cutoff_day} 00:00:00");
+    // 指定聚合器时沿用 stat_day 的日期表达式以获得「等值+范围」；全部聚合器时
+    // 直接用 created_at 下界走 stat_time 范围扫描，避免为月份分组扫描全部历史。
+    let (where_clause, bind): (&str, Vec<&dyn ToSql>) = match aggregator_id.as_ref() {
+        Some(id) => (
+            "WHERE aggregator_id=?1 AND substr(created_at,1,10)>=?2",
+            vec![id, &cutoff_day],
+        ),
+        None => ("WHERE created_at>=?1", vec![&cutoff_time]),
+    };
+    bucket_query(conn, "substr(created_at,1,7)", where_clause, "k", &bind)
+}
+
+/// 按年统计：全部历史年份，key 为 "YYYY"
+pub fn stats_yearly(conn: &Connection, aggregator_id: Option<i64>) -> Result<Vec<StatsBucket>> {
+    let (where_clause, bind): (&str, Vec<&dyn ToSql>) = match aggregator_id.as_ref() {
+        Some(id) => ("WHERE aggregator_id=?1", vec![id]),
+        None => ("", vec![]),
+    };
+    bucket_query(conn, "substr(created_at,1,4)", where_clause, "k", &bind)
 }
 
 /// 按小时统计：指定日期（"YYYY-MM-DD"）内 0-23 点各小时用量
@@ -2602,7 +2643,7 @@ mod tests {
         }
 
         // 统计查询形状全集（与 bucket_query 实际生成的 SQL 一致，含 ORDER BY 与聚合器过滤变体）：
-        // 累计 / 按聚合器 / 按计划 / 小计时间范围 / 按天 / 按小时 / 按模型
+        // 累计 / 按聚合器 / 按计划 / 小计时间范围 / 按天 / 按月 / 按年 / 按小时 / 按模型
         let cases = [
             STATS_SELECT.to_string(),
             format!("{STATS_SELECT} WHERE aggregator_id=?1"),
@@ -2614,6 +2655,19 @@ mod tests {
             "SELECT substr(created_at,1,10) AS k, COALESCE(SUM(total_tokens),0), COUNT(*) \
              FROM messages WHERE aggregator_id=?1 AND substr(created_at,1,10)>=?2 \
              GROUP BY k ORDER BY k"
+                .to_string(),
+            "SELECT substr(created_at,1,7) AS k, COALESCE(SUM(total_tokens),0), COUNT(*) \
+             FROM messages WHERE created_at>=?1 GROUP BY k ORDER BY k"
+                .to_string(),
+            "SELECT substr(created_at,1,7) AS k, COALESCE(SUM(total_tokens),0), COUNT(*) \
+             FROM messages WHERE aggregator_id=?1 AND substr(created_at,1,10)>=?2 \
+             GROUP BY k ORDER BY k"
+                .to_string(),
+            "SELECT substr(created_at,1,4) AS k, COALESCE(SUM(total_tokens),0), COUNT(*) \
+             FROM messages GROUP BY k ORDER BY k"
+                .to_string(),
+            "SELECT substr(created_at,1,4) AS k, COALESCE(SUM(total_tokens),0), COUNT(*) \
+             FROM messages WHERE aggregator_id=?1 GROUP BY k ORDER BY k"
                 .to_string(),
             "SELECT substr(created_at,12,2) AS k, COALESCE(SUM(total_tokens),0), COUNT(*) \
              FROM messages WHERE substr(created_at,1,10)=?1 GROUP BY k \
@@ -2853,6 +2907,138 @@ mod tests {
             1,
             "agg1 的绑定不应受影响"
         );
+    }
+
+    #[test]
+    fn monthly_cutoff_handles_month_end_and_year_boundary() {
+        let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(monthly_cutoff(date(2026, 3, 31), 2), date(2026, 2, 1));
+        assert_eq!(monthly_cutoff(date(2026, 12, 31), 12), date(2026, 1, 1));
+        assert_eq!(monthly_cutoff(date(2026, 1, 15), 2), date(2025, 12, 1));
+        assert_eq!(monthly_cutoff(date(2026, 5, 20), 1), date(2026, 5, 1));
+        assert_eq!(monthly_cutoff(date(2026, 5, 20), 0), date(2026, 5, 1));
+    }
+
+    #[test]
+    fn monthly_and_yearly_stats() {
+        use chrono::Datelike;
+
+        let conn = mem();
+        let agg1 = create_aggregator(&conn, "g1", 8300, "cpm-x", 100, STRATEGY_THRESHOLD_ROTATION)
+            .unwrap();
+        let agg2 = create_aggregator(&conn, "g2", 8301, "cpm-y", 100, STRATEGY_THRESHOLD_ROTATION)
+            .unwrap();
+        let this_month = chrono::Local::now().date_naive().with_day(1).unwrap();
+        let prev_month = this_month
+            .checked_sub_months(chrono::Months::new(1))
+            .unwrap();
+        let old_month = this_month
+            .checked_sub_months(chrono::Months::new(36))
+            .unwrap();
+
+        let insert_at = |aggregator_id: i64, created: chrono::NaiveDate, base: i64| {
+            insert_message(
+                &conn,
+                &NewMessage {
+                    aggregator_id,
+                    plan_id: None,
+                    method: "POST".into(),
+                    path: "/v1/messages".into(),
+                    status: 200,
+                    request_body: "req".into(),
+                    response_body: "resp".into(),
+                    model: "glm-4.7".into(),
+                    prompt_tokens: base,
+                    completion_tokens: base + 10,
+                    cache_read_tokens: base + 20,
+                    cache_creation_tokens: base + 30,
+                    total_tokens: 4 * base + 60,
+                    duration_ms: 1,
+                    session_key: String::new(),
+                    session_title: None,
+                },
+                &BodyStore::new(),
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET created_at=?1 WHERE id=(SELECT MAX(id) FROM messages)",
+                params![created.format("%Y-%m-%d 12:00:00").to_string()],
+            )
+            .unwrap();
+        };
+        insert_at(agg1.id, this_month, 1);
+        insert_at(agg1.id, this_month, 2);
+        insert_at(agg1.id, prev_month, 4);
+        insert_at(agg2.id, this_month, 8);
+        insert_at(agg1.id, old_month, 16);
+
+        // base_sum 与请求数可唯一确定五项 Token 的期望合计，避免字段错序仍碰巧通过。
+        let assert_usage = |b: &StatsBucket, base_sum: i64, requests: i64| {
+            assert_eq!(b.prompt_tokens, base_sum);
+            assert_eq!(b.completion_tokens, base_sum + 10 * requests);
+            assert_eq!(b.cache_read_tokens, base_sum + 20 * requests);
+            assert_eq!(b.cache_creation_tokens, base_sum + 30 * requests);
+            assert_eq!(b.total_tokens, 4 * base_sum + 60 * requests);
+            assert_eq!(b.requests, requests);
+        };
+        fn bucket<'a>(rows: &'a [StatsBucket], key: String) -> &'a StatsBucket {
+            rows.iter().find(|b| b.key == key).unwrap_or_else(|| {
+                panic!(
+                    "缺少统计桶 {key}: {:?}",
+                    rows.iter().map(|b| &b.key).collect::<Vec<_>>()
+                )
+            })
+        }
+
+        let monthly = stats_monthly(&conn, Some(agg1.id), 2).unwrap();
+        assert_eq!(monthly.len(), 2, "36 个月前的记录应被 cutoff 排除");
+        assert_eq!(monthly[0].key, prev_month.format("%Y-%m").to_string());
+        assert_eq!(monthly[1].key, this_month.format("%Y-%m").to_string());
+        assert_usage(&monthly[0], 4, 1);
+        assert_usage(&monthly[1], 3, 2);
+
+        // 全部聚合器包含 agg2；指定未知聚合器则为空。
+        let all_monthly = stats_monthly(&conn, None, 2).unwrap();
+        assert_usage(
+            bucket(&all_monthly, this_month.format("%Y-%m").to_string()),
+            11,
+            3,
+        );
+        assert!(stats_monthly(&conn, Some(agg1.id + agg2.id + 100), 2)
+            .unwrap()
+            .is_empty());
+
+        let yearly = stats_yearly(&conn, Some(agg1.id)).unwrap();
+        let current_year = this_month.year();
+        let same_year = prev_month.year() == current_year;
+        assert_eq!(
+            yearly.len(),
+            if same_year { 2 } else { 3 },
+            "只返回真实年份桶"
+        );
+        let keys = yearly.iter().map(|b| b.key.clone()).collect::<Vec<_>>();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+        assert_usage(
+            bucket(&yearly, current_year.to_string()),
+            if same_year { 7 } else { 3 },
+            if same_year { 3 } else { 2 },
+        );
+        assert_usage(bucket(&yearly, old_month.year().to_string()), 16, 1);
+        if !same_year {
+            assert_usage(bucket(&yearly, prev_month.year().to_string()), 4, 1);
+        }
+
+        let all_yearly = stats_yearly(&conn, None).unwrap();
+        assert_usage(
+            bucket(&all_yearly, current_year.to_string()),
+            if same_year { 15 } else { 11 },
+            if same_year { 4 } else { 3 },
+        );
+        assert!(stats_yearly(&conn, Some(agg1.id + agg2.id + 100))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

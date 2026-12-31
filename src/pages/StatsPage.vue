@@ -45,6 +45,33 @@
       </div>
     </a-card>
 
+    <a-card title="按月统计" size="small" style="margin-bottom: 16px">
+      <template #extra>
+        <a-radio-group v-model:value="months" size="small" @change="loadMonthly">
+          <a-radio-button :value="6">近 6 个月</a-radio-button>
+          <a-radio-button :value="12">近 12 个月</a-radio-button>
+          <a-radio-button :value="24">近 24 个月</a-radio-button>
+        </a-radio-group>
+      </template>
+      <TokenBars :bars="monthlyBars" :height="220" />
+      <div class="legend">
+        <span><i class="dot prompt" /> 输入 Token</span>
+        <span><i class="dot cache" /> 缓存读</span>
+        <span><i class="dot cache-creation" /> 缓存写</span>
+        <span><i class="dot completion" /> 输出 Token</span>
+      </div>
+    </a-card>
+
+    <a-card title="按年统计" size="small" style="margin-bottom: 16px">
+      <TokenBars :bars="yearlyBars" :height="220" />
+      <div class="legend">
+        <span><i class="dot prompt" /> 输入 Token</span>
+        <span><i class="dot cache" /> 缓存读</span>
+        <span><i class="dot cache-creation" /> 缓存写</span>
+        <span><i class="dot completion" /> 输出 Token</span>
+      </div>
+    </a-card>
+
     <a-card title="按模型统计" size="small">
       <template #extra>
         <a-radio-group v-model:value="modelDays" size="small" @change="loadModels">
@@ -103,7 +130,15 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { message } from "ant-design-vue";
 import dayjs, { type Dayjs } from "dayjs";
 import TokenBars, { type BarItem } from "../components/TokenBars.vue";
-import { dailyStats, hourlyStats, listAggregators, modelStats, onNewMessage } from "../api";
+import {
+  dailyStats,
+  hourlyStats,
+  listAggregators,
+  modelStats,
+  monthlyStats,
+  onNewMessage,
+  yearlyStats,
+} from "../api";
 import type { StatsBucket } from "../types";
 import { debounce, formatNumber } from "../utils";
 
@@ -190,6 +225,71 @@ async function loadHourly() {
   }
 }
 
+// ---- 按月 / 按年 ----
+const months = ref(12);
+const monthly = ref<StatsBucket[]>([]);
+const yearly = ref<StatsBucket[]>([]);
+
+/** 近 N 个月序列（补零），key 为 "YYYY-MM" */
+function lastNMonths(n: number): string[] {
+  const current = dayjs().startOf("month");
+  return Array.from({ length: n }, (_, i) =>
+    current.subtract(n - 1 - i, "month").format("YYYY-MM"),
+  );
+}
+
+function periodBar(key: string, b?: StatsBucket): BarItem {
+  const prompt = b?.prompt_tokens ?? 0;
+  const completion = b?.completion_tokens ?? 0;
+  const cacheRead = b?.cache_read_tokens ?? 0;
+  const cacheCreation = b?.cache_creation_tokens ?? 0;
+  const total = b?.total_tokens ?? 0;
+  return {
+    label: key,
+    value: total,
+    promptValue: prompt,
+    cacheValue: cacheRead,
+    cacheCreationValue: cacheCreation,
+    completionValue: completion,
+    tooltip: `${key}｜总量 ${formatNumber(total)}（入 ${formatNumber(prompt)} / 缓存读 ${formatNumber(cacheRead)} / 缓存写 ${formatNumber(cacheCreation)} / 出 ${formatNumber(completion)}）｜${b?.requests ?? 0} 次请求`,
+  };
+}
+
+const monthlyBars = computed<BarItem[]>(() => {
+  const byKey = new Map(monthly.value.map((b) => [b.key, b]));
+  return lastNMonths(months.value).map((key) => periodBar(key, byKey.get(key)));
+});
+
+const yearlyBars = computed<BarItem[]>(() => {
+  if (yearly.value.length === 0) return [];
+  const byKey = new Map(yearly.value.map((b) => [b.key, b]));
+  const first = Number(yearly.value[0].key);
+  const current = dayjs().year();
+  return Array.from({ length: current - first + 1 }, (_, i) => {
+    const key = String(first + i);
+    return periodBar(key, byKey.get(key));
+  });
+});
+
+async function loadMonthly() {
+  try {
+    monthly.value = await monthlyStats({
+      aggregatorId: filterAgg.value,
+      months: months.value,
+    });
+  } catch (e) {
+    message.error(String(e));
+  }
+}
+
+async function loadYearly() {
+  try {
+    yearly.value = await yearlyStats({ aggregatorId: filterAgg.value });
+  } catch (e) {
+    message.error(String(e));
+  }
+}
+
 // ---- 按模型 ----
 const models = ref<StatsBucket[]>([]);
 /** 时间段：0 = 全部时间，>0 = 近 N 天 */
@@ -227,7 +327,7 @@ async function loadModels() {
 
 function reloadAll() {
   loading.value = true;
-  Promise.all([loadDaily(), loadHourly(), loadModels()]).finally(
+  Promise.all([loadDaily(), loadHourly(), loadMonthly(), loadYearly(), loadModels()]).finally(
     () => (loading.value = false),
   );
 }

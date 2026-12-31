@@ -87,6 +87,8 @@ pub fn run() {
             commands::messages::reset_trip,
             commands::messages::toggle_trip_pause,
             commands::messages::daily_stats,
+            commands::messages::monthly_stats,
+            commands::messages::yearly_stats,
             commands::messages::hourly_stats,
             commands::messages::model_stats,
             commands::system::get_db_info,
